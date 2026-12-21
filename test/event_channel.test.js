@@ -82,6 +82,7 @@ test('the reply counter advances so consecutive replies decrypt', () => {
 });
 
 test('keys are derived with swapped read/write info strings', () => {
+  const salt = Buffer.from('Events-Salt');
   const expand = (info) => Buffer.from(crypto.hkdfSync('sha512', sharedKey, salt, info, 32));
   const { writeKey, readKey } = deriveEventChannelKeys(sharedKey);
   assert.deepStrictEqual(writeKey, expand('Events-Read-Encryption-Key'));
