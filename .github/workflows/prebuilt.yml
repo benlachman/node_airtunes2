@@ -1,0 +1,43 @@
+name: Prebuilt addon
+
+# Builds the addon natively for linux-arm64 (the Raspberry Pi) on Node 24, runs
+# the tests, and packs the release tarball. Pushing a v* tag attaches the
+# tarball to the GitHub release for that tag, creating the release if needed.
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install dependencies and compile the addon
+        run: npm install
+      - run: npm test
+      - name: Pack the tarball
+        run: |
+          node -p "'Node ' + process.version + ', ABI ' + process.versions.modules"
+          scripts/pack-prebuilt.sh build/Release/airtunes.node
+          tar -tzf airtunes2-*.tgz | grep prebuilds/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: airtunes2-tarball
+          path: airtunes2-*.tgz
+      - name: Attach the tarball to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes ""
+          gh release upload "$GITHUB_REF_NAME" airtunes2-*.tgz --clobber
