@@ -55,9 +55,21 @@ test('the AirPlay 2 SETUP properties carry the derived deviceID and a fresh, val
   const first = client.makeSetupProperties();
   const second = client.makeSetupProperties();
   assert.strictEqual(first.deviceID, deriveSenderIdentity('unit-one').deviceId);
-  assert.match(first.sessionUUID, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.match(first.sessionUUID, /^[0-9A-F]{8}-[0-9A-F]{4}-4[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{12}$/);
   assert.notStrictEqual(first.sessionUUID, second.sessionUUID);
   assert.notStrictEqual(newClient('unit-two').makeSetupProperties().deviceID, first.deviceID);
+});
+
+test('an empty or non-string senderId throws a TypeError naming the option', () => {
+  const AirTunes = require('../lib/index.js');
+  for (const invalid of ['', 42, null, {}, false]) {
+    assert.throws(() => deriveSenderIdentity(invalid), { name: 'TypeError', message: /senderId/ });
+    assert.throws(() => newClient(invalid), { name: 'TypeError', message: /senderId/ });
+    assert.throws(() => new AirTunes({ senderId: invalid }), { name: 'TypeError', message: /senderId/ });
+    const airtunes = new AirTunes();
+    assert.throws(() => airtunes.add('127.0.0.1', { senderId: invalid }), { name: 'TypeError', message: /senderId/ });
+  }
+  assert.doesNotThrow(() => deriveSenderIdentity(undefined));
 });
 
 test('the old hardcoded identifiers appear nowhere in lib/', () => {
