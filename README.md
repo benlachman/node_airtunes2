@@ -115,6 +115,7 @@ var device = airtunes.add(host, {
 * `host` and `port` are the location of the AirTunes device as reported by Zeroconf. The default port is 5000.
 * `volume` is the initial volume, which must be between 0 and 100. The default volume is 50.
 * AirTunes makes it possible to protect devices with a `password`, which is of course optional. Bonjour indicates if the device demands a password.
+* `senderId` (also accepted by `new AirTunes({ senderId })`) is a stable id for this installation. The `DACP-ID` and AirPlay 2 `deviceID` presented to receivers are derived from it, so two installations are distinguishable. Without it (or with `null`) a random identity is used for the life of the process, the same for every device; a device given no `senderId` (or `null`) in `add()` uses the constructor's. An empty string or any other type throws a `TypeError`.
 
 AirTunes devices emit `'status'` events:
 
