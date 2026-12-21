@@ -68,16 +68,16 @@ Usage
 
 ### Release
 
-The fork is installed from a tarball attached to the GitHub release, because installing it as a git dependency makes npm build it twice. The tarball carries the addon prebuilt for linux-arm64 (the Raspberry Pi) under `prebuilds/linux-arm64-node-<ABI>/`, where `<ABI>` is `process.versions.modules` (137 for Node 24). On any other platform or Node version `npm install` finds no match and compiles the addon with `node-gyp` instead, which needs a C++20 compiler.
+The fork is installed from a tarball attached to the GitHub release, because installing it as a git dependency makes npm build it twice. The tarball carries the addon prebuilt for linux-arm64 (the Raspberry Pi) under `prebuilds/linux-arm64-node-<ABI>/`, where `<ABI>` is `process.versions.modules`: 115 for Node 20 and 137 for Node 24. On any other platform or Node version `npm install` finds no match and compiles the addon with `node-gyp` instead, which needs a C++20 compiler.
 
 To cut a release:
 
 1. Bump `version` in `package.json` to `2.4.9-babelpod.N` and merge.
-2. Push the tag: `git tag v2.4.9-babelpod.N && git push origin v2.4.9-babelpod.N`. The "Prebuilt addon" workflow builds natively on a linux-arm64 runner with Node 24, runs the tests, packs `airtunes2-<version>.tgz` and attaches it to the release for the tag (creating it if needed). Run the workflow by hand to get the tarball as an artifact without releasing.
+2. Push the tag: `git tag v2.4.9-babelpod.N && git push origin v2.4.9-babelpod.N`. The "Prebuilt addon" workflow builds natively on a linux-arm64 runner with Node 20 and Node 24, runs the tests on each, packs `airtunes2-<version>.tgz` and attaches it to the release for the tag (creating it if needed). Run the workflow by hand to get the tarball as an artifact without releasing.
 
 The prebuilt links against the glibc of the CI image (Ubuntu 24.04, 2.39), which runs on Debian 13 trixie (2.41).
 
-To build the tarball locally instead, run `npm run pack-release` (needs Docker); it builds in `node:24-trixie` and runs `scripts/pack-prebuilt.sh`.
+To build the tarball locally instead, run `npm run pack-release` (needs Docker); it builds in `node:20-trixie` and `node:24-trixie` and runs `scripts/pack-prebuilt.sh`.
 
 ### Playback
 
