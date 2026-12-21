@@ -118,10 +118,10 @@ AirTunes devices emit `'status'` events:
 * `'stopped'`: The device was stopped and has been removed from the pool.
 * `'need_password'`: The device demands a password or code and none was passed.
 * `'pair_success'` / `'pair_failed'`: AirPlay pairing succeeded or was rejected.
-* `'auth_required'`: The receiver refused the handshake with 401, 403 or 470 (it wants a code or password, or its access setting excludes us). The status is emitted with the response code, the device is cleaned up, and `'ready'` is never emitted.
-* `'error'`: The receiver answered SETUP or RECORD with any other non-2xx code. Emitted with the response code; the device is cleaned up and `'ready'` is never emitted.
+* `'auth_required'`: The receiver refused the handshake with 401, 403 or 470 (it wants a code or password, or its access setting excludes us). A 401 digest challenge is still retried first when a password is configured. Emitted with the response code, the device is cleaned up (`'stopped'` follows), and `'ready'` is never emitted.
+* `'refused'`: The receiver answered SETUP or RECORD with any other non-2xx code (453 stays `'busy'`). Emitted with the response code; same cleanup, no `'ready'`.
 
-On the `AirTunes` instance these arrive as `device` events: `(deviceKey, status, detail)`, where `detail` is the response code for `'auth_required'` and `'error'`.
+On the `AirTunes` instance these arrive as `device` events: `(deviceKey, status, detail)`, where `detail` is the response code for `'auth_required'` and `'refused'`.
 
 They also emit `'error'` events. After an error, a device will no longer emit any events.
 
