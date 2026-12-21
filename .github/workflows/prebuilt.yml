@@ -1,0 +1,103 @@
+name: Prebuilt addon
+
+# Builds the addon natively for linux-arm64 (the Raspberry Pi) on Node 20 and
+# Node 24, runs the tests on each, and packs one release tarball carrying both
+# prebuilts. Pushing a v* tag attaches the tarball to the GitHub release for
+# that tag, creating the release if needed.
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Install dependencies and compile the addon
+        run: npm install
+      - run: npm test
+      - name: Record the ABI next to the addon
+        run: |
+          mkdir addon
+          cp build/Release/airtunes.node addon/
+          node -p process.versions.modules > addon/abi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: addon-node-${{ matrix.node }}
+          path: addon/
+
+  pack:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: addon-node-*
+          path: addons
+      - name: Pack one tarball with both prebuilts
+        run: |
+          pairs=""
+          for directory in addons/*; do
+            pairs="$pairs $directory/airtunes.node:$(cat "$directory/abi")"
+          done
+          scripts/pack-prebuilt.sh $pairs
+      - name: Check the tarball carries both prebuilts
+        run: |
+          tar -tzf airtunes2-*.tgz | grep prebuilds/
+          for abi in 115 137; do
+            tar -tzf airtunes2-*.tgz | grep -qx "package/prebuilds/linux-arm64-node-$abi/airtunes.node" \
+              || { echo "missing prebuilds/linux-arm64-node-$abi"; exit 1; }
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: airtunes2-tarball
+          path: airtunes2-*.tgz
+      - name: Attach the tarball to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes ""
+          gh release upload "$GITHUB_REF_NAME" airtunes2-*.tgz --clobber
+
+  install:
+    needs: pack
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 24]
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: airtunes2-tarball
+      - name: Install the tarball and check it uses the prebuilt without compiling
+        run: |
+          abi=$(node -p process.versions.modules)
+          mkdir consumer && cd consumer
+          npm init -y >/dev/null
+          npm install --foreground-scripts ../airtunes2-*.tgz 2>&1 | tee install.log
+          grep -q "using the prebuilt addon for linux-arm64-node-$abi" install.log
+          ! grep -q "node-gyp" install.log
+          node -e "require('airtunes2/build/Release/airtunes.node'); console.log('addon loads on Node', process.version, 'ABI', process.versions.modules)"
