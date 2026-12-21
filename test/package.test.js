@@ -59,7 +59,8 @@ test('every package lib/ requires is a dependency, and every dependency is requi
   assert.deepStrictEqual([...required].sort(), Object.keys(require('../package.json').dependencies).sort());
 });
 
-function runInstall(t, rebuildCommand) {
+// Runs install.js as if on `platform`, by preloading a script that overrides process.platform
+function runInstall(t, rebuildCommand, platform = 'linux') {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'airtunes2-'));
   t.after(() => fs.rmSync(directory, { recursive: true }));
   fs.mkdirSync(path.join(directory, 'scripts'));
@@ -67,7 +68,9 @@ function runInstall(t, rebuildCommand) {
     fs.copyFileSync(path.join(packageRoot, 'scripts', script), path.join(directory, 'scripts', script));
   }
   fs.writeFileSync(path.join(directory, 'package.json'), JSON.stringify({ scripts: { rebuild: rebuildCommand } }));
-  return spawnSync(process.execPath, [path.join(directory, 'scripts', 'install.js')], { encoding: 'utf8' });
+  const setPlatform = path.join(directory, 'set-platform.js');
+  fs.writeFileSync(setPlatform, `Object.defineProperty(process, 'platform', { value: ${JSON.stringify(platform)} });`);
+  return spawnSync(process.execPath, ['--require', setPlatform, path.join(directory, 'scripts', 'install.js')], { encoding: 'utf8' });
 }
 
 test('install compiles when no prebuilt addon matches', (t) => {
@@ -77,5 +80,12 @@ test('install compiles when no prebuilt addon matches', (t) => {
 test('install fails with one clear line when there is no prebuilt addon and compiling fails', (t) => {
   const { status, stderr } = runInstall(t, 'exit 1');
   assert.strictEqual(status, 1);
-  assert.match(stderr, new RegExp(`no prebuilt addon matched ${process.platform}-${process.arch} on Node ABI ${process.versions.modules}, and compiling it failed`));
+  assert.match(stderr, new RegExp(`no prebuilt addon matched linux-${process.arch} on Node ABI ${process.versions.modules}, and compiling it failed`));
+});
+
+test('install skips the addon on macOS without compiling', (t) => {
+  const { status, stdout, stderr } = runInstall(t, 'echo rebuild ran && exit 1', 'darwin');
+  assert.strictEqual(status, 0);
+  assert.strictEqual(stdout, 'airtunes2: the native addon is not used on macOS; skipping\n');
+  assert.strictEqual(stderr, '');
 });
