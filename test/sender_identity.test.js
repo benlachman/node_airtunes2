@@ -66,10 +66,14 @@ test('an empty or non-string senderId throws a TypeError naming the option', () 
     assert.throws(() => deriveSenderIdentity(invalid), { name: 'TypeError', message: /senderId/ });
     assert.throws(() => newClient(invalid), { name: 'TypeError', message: /senderId/ });
     assert.throws(() => new AirTunes({ senderId: invalid }), { name: 'TypeError', message: /senderId/ });
-    const airtunes = new AirTunes();
+    // Not a real instance: constructing one opens timers that keep the test process alive.
+    const airtunes = Object.create(AirTunes.prototype);
     assert.throws(() => airtunes.add('127.0.0.1', { senderId: invalid }), { name: 'TypeError', message: /senderId/ });
   }
   assert.doesNotThrow(() => deriveSenderIdentity(undefined));
+  const airtunes = Object.create(AirTunes.prototype);
+  airtunes.devices = { add: (type, host, options) => options };
+  assert.strictEqual(airtunes.add('127.0.0.1', {}).senderId, undefined);
 });
 
 test('the old hardcoded identifiers appear nowhere in lib/', () => {
