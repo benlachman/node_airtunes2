@@ -82,3 +82,38 @@ test('opening the event channel again destroys the previous socket', async () =>
   accepted.forEach(socket => socket.destroy());
   server.close();
 });
+
+test('opening the event channel without a shared secret skips it without a socket', () => {
+  const client = new RTSP.Client(50, null, { lastSeq: 0 }, { airplay2: true });
+  client.hostip = '127.0.0.1';
+  client.eventPort = 1;
+  const originalError = console.error;
+  const logged = [];
+  console.error = (...args) => logged.push(args.join(' '));
+  try {
+    client.openEventChannel();
+  } finally {
+    console.error = originalError;
+  }
+  assert.strictEqual(client.eventsocket, null);
+  assert.strictEqual(logged.length, 1);
+});
+
+test('the shared secret is cleared on cleanup', () => {
+  const client = new RTSP.Client(50, null, { lastSeq: 0 }, { airplay2: true });
+  client.sharedSecret = Buffer.alloc(32, 1);
+  client.cleanup('stopped');
+  assert.strictEqual(client.sharedSecret, null);
+});
+
+test('the shared secret is cleared when pairing restarts', () => {
+  const client = new RTSP.Client(50, null, { lastSeq: 0 }, { airplay2: true });
+  client.sharedSecret = Buffer.alloc(32, 1);
+  client.needPin = true;
+  client.socket = { write() {} };
+  client.status = 14; // PAIR_PIN_START
+  client.sendNextRequest();
+  assert.strictEqual(client.sharedSecret, null);
+  client.socket = null;
+  client.cleanup('stopped');
+});
