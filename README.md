@@ -75,7 +75,11 @@ To cut a release:
 1. Bump `version` in `package.json` to `2.4.9-babelpod.N` and merge.
 2. Push the tag: `git tag v2.4.9-babelpod.N && git push origin v2.4.9-babelpod.N`. The "Prebuilt addon" workflow builds natively on a linux-arm64 runner with Node 20 and Node 24, runs the tests on each, packs `airtunes2-<version>.tgz` and attaches it to the release for the tag (creating it if needed). Run the workflow by hand to get the tarball as an artifact without releasing.
 
-The prebuilt links against the glibc of the CI image (Ubuntu 24.04, 2.39), which runs on Debian 13 trixie (2.41).
+The prebuilts target Debian 13 trixie on arm64 (glibc 2.41, libstdc++ from GCC 14), which is what PattyPi and the AirSpin firmware image run. They are built on Ubuntu 24.04 (glibc 2.39, GCC 13), which is older, and CI checks that each addon needs no newer `GLIBC_`, `GLIBCXX_` or `CXXABI_` symbol version than trixie provides (`scripts/check-libc-versions.sh`) and installs the packed tarball inside a `debian:trixie` container on Node 20 and 24.
+
+`npm install` uses the prebuilt when one matches, compiles with `node-gyp` otherwise, and fails with a one-line error naming the platform, architecture and Node ABI if the compile fails too.
+
+A release job attaches the tarball and `airtunes2-<version>.tgz.sha256` to the release. It only runs for `v*` tags whose commit is on `babelpod`, and it refuses to replace an asset that is already published.
 
 To build the tarball locally instead, run `npm run pack-release` (needs Docker); it builds in `node:20-trixie` and `node:24-trixie` and runs `scripts/pack-prebuilt.sh`.
 
