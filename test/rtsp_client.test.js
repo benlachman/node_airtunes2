@@ -41,3 +41,44 @@ test('a response body in a later TCP segment is waited for', async () => {
   assert.ok(message.toString().endsWith('\r\n\r\nbody'));
   session.close();
 });
+
+// Opens the event channel of a client against a local receiver.
+async function openEventChannelAgainst(sharedSecret) {
+  const accepted = [];
+  const server = net.createServer(socket => { socket.on('error', () => {}); accepted.push(socket); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const client = new RTSP.Client(50, null, { lastSeq: 0 }, { airplay2: true });
+  client.hostip = '127.0.0.1';
+  client.eventPort = server.address().port;
+  client.sharedSecret = sharedSecret;
+  client.openEventChannel();
+  while (!accepted.length) await new Promise(resolve => setTimeout(resolve, 5));
+  return { client, receiverSocket: accepted[0], accepted, server };
+}
+
+test('a decrypt failure on the event channel destroys only the event socket', async () => {
+  const { client, receiverSocket, server } = await openEventChannelAgainst(Buffer.alloc(32, 1));
+  const mainSocket = new net.Socket();
+  client.socket = mainSocket;
+  const closed = new Promise(resolve => client.eventsocket.once('close', resolve));
+  const originalError = console.error;
+  console.error = () => {};
+  receiverSocket.write(Buffer.concat([Buffer.from([4, 0]), Buffer.alloc(20, 9)]));
+  await closed;
+  console.error = originalError;
+  assert.ok(client.eventsocket.destroyed);
+  assert.strictEqual(mainSocket.destroyed, false);
+  assert.notStrictEqual(client.status, 7);
+  server.close();
+});
+
+test('opening the event channel again destroys the previous socket', async () => {
+  const { client, accepted, server } = await openEventChannelAgainst(Buffer.alloc(32, 1));
+  const first = client.eventsocket;
+  client.openEventChannel();
+  assert.ok(first.destroyed);
+  assert.notStrictEqual(client.eventsocket, first);
+  client.eventsocket.destroy();
+  accepted.forEach(socket => socket.destroy());
+  server.close();
+});

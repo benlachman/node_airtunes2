@@ -82,7 +82,6 @@ test('the reply counter advances so consecutive replies decrypt', () => {
 });
 
 test('keys are derived with swapped read/write info strings', () => {
-  const salt = Buffer.from('Events-Salt');
   const expand = (info) => Buffer.from(crypto.hkdfSync('sha512', sharedKey, salt, info, 32));
   const { writeKey, readKey } = deriveEventChannelKeys(sharedKey);
   assert.deepStrictEqual(writeKey, expand('Events-Read-Encryption-Key'));
@@ -94,4 +93,74 @@ test('a frame with a bad tag is refused', () => {
   const sealed = receiver.encrypt(request(1));
   sealed[sealed.length - 1] ^= 1;
   assert.throws(() => channel.push(sealed), /could not decrypt/);
+});
+
+test('known-answer: a frame sealed with raw crypto is decoded', () => {
+  const channelKeys = deriveEventChannelKeys(sharedKey);
+  const seal = (plain, counter) => {
+    const length = Buffer.alloc(2);
+    length.writeUInt16LE(plain.length);
+    const nonce = Buffer.alloc(12);
+    nonce.writeBigUInt64LE(BigInt(counter), 4);
+    const cipher = crypto.createCipheriv('chacha20-poly1305', channelKeys.readKey, nonce, { authTagLength: 16 });
+    cipher.setAAD(length, { plaintextLength: plain.length });
+    const body = Buffer.concat([cipher.update(plain), cipher.final()]);
+    return Buffer.concat([length, body, cipher.getAuthTag()]);
+  };
+  const sent = [];
+  const raw = new EventChannel({ sharedKey, write: (data) => sent.push(data) });
+  raw.push(Buffer.concat([seal(request(1), 0), seal(request(2), 1)]));
+  // the writer's output decoded with raw crypto, counters 0 and 1
+  const output = Buffer.concat(sent);
+  let offset = 0;
+  const texts = [];
+  for (let counter = 0; offset < output.length; counter++) {
+    const length = output.subarray(offset, offset + 2);
+    const size = length.readUInt16LE(0);
+    const nonce = Buffer.alloc(12);
+    nonce.writeBigUInt64LE(BigInt(counter), 4);
+    const decipher = crypto.createDecipheriv('chacha20-poly1305', channelKeys.writeKey, nonce, { authTagLength: 16 });
+    decipher.setAAD(length, { plaintextLength: size });
+    decipher.setAuthTag(output.subarray(offset + 2 + size, offset + 18 + size));
+    texts.push(Buffer.concat([decipher.update(output.subarray(offset + 2, offset + 2 + size)), decipher.final()]).toString());
+    offset += size + 18;
+  }
+  assert.strictEqual(texts.length, 2);
+  assert.match(texts[0], /^RTSP\/1\.0 200 OK\r\n[\s\S]*CSeq: 1\r\n/);
+  assert.match(texts[1], /CSeq: 2/);
+});
+
+test('a declared frame length over 1024 is refused', () => {
+  const { channel } = setup();
+  const header = Buffer.alloc(2);
+  header.writeUInt16LE(1025);
+  assert.throws(() => channel.push(header), /too large/);
+});
+
+test('input that is not RTSP is not answered with a crash', () => {
+  const { channel, receiver, replies } = setup();
+  channel.push(receiver.encrypt(Buffer.from('hello there\r\n\r\n')));
+  const [reply] = replies();
+  assert.match(reply, /^RTSP\/1\.0 200 OK/);
+});
+
+test('a body split across frames is waited for', () => {
+  const { channel, receiver, replies } = setup();
+  const whole = request(9, '/command', 'y'.repeat(100));
+  channel.push(receiver.encrypt(whole.subarray(0, whole.length - 60)));
+  assert.strictEqual(replies().length, 0);
+  channel.push(receiver.encrypt(whole.subarray(whole.length - 60)));
+  assert.match(replies()[0], /CSeq: 9/);
+});
+
+test('pair-verify (curve25519) secrets work the same as transient ones', () => {
+  const secret = crypto.randomBytes(32);
+  const written = [];
+  const channel = new EventChannel({ sharedKey: secret, write: (data) => written.push(data) });
+  const keys = deriveEventChannelKeys(secret);
+  const receiver = new Credentials();
+  receiver.writeKey = keys.readKey;
+  receiver.readKey = keys.writeKey;
+  channel.push(receiver.encrypt(request(5)));
+  assert.match(receiver.decrypt(Buffer.concat(written)).toString(), /CSeq: 5/);
 });
