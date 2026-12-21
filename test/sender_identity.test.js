@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const RTSP = require('../lib/rtsp');
 const bplistParser = require('bplist-parser');
 const AirTunes = require('../lib/index.js');
@@ -52,6 +53,20 @@ test('without a senderId the identity is random per process but stable within it
   assert.notStrictEqual(first.dacpId, '04F8191D99BEC6E9');
   assert.notStrictEqual(first.deviceId, '2C:61:F3:B6:64:C1');
   assert.ok(lines.length <= 1, 'logs at most once');
+});
+
+test('without a senderId each process gets a different identity', () => {
+  const fallbackIdentityOfNewProcess = () => {
+    const output = execFileSync(process.execPath, ['-e', `
+      const { deriveSenderIdentity } = require(${JSON.stringify(path.join(__dirname, '..', 'lib', 'sender_identity'))});
+      console.log(JSON.stringify(deriveSenderIdentity()));
+    `], { encoding: 'utf8' });
+    return JSON.parse(output.trim().split('\n').pop());
+  };
+  const first = fallbackIdentityOfNewProcess();
+  const second = fallbackIdentityOfNewProcess();
+  assert.notStrictEqual(first.dacpId, second.dacpId);
+  assert.notStrictEqual(first.deviceId, second.deviceId);
 });
 
 test('the AirPlay 2 SETUP properties carry the derived deviceID and a fresh, valid sessionUUID each time', () => {
