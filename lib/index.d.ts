@@ -42,16 +42,16 @@ declare namespace AirTunes {
     airplay2: boolean
     debug: boolean
     forceAlac: boolean
-    /** Stable per-installation id; overrides the constructor's senderId for this device. */
-    senderId?: string
+    /** Stable per-installation id; overrides the constructor's senderId for this device. null or omitted inherits it. */
+    senderId?: string | null
   }
 
   interface ClientOptions {
     /**
      * Stable per-installation id. The DACP-ID and AirPlay 2 deviceID shown to receivers derive from it.
-     * Must be a non-empty string (a TypeError is thrown otherwise). When omitted, a random identity is used for the process.
+     * Must be a non-empty string (a TypeError is thrown otherwise). When omitted or null, a random identity is used for the process.
      */
-    senderId?: string
+    senderId?: string | null
   }
 
   interface CircularBuffer {
