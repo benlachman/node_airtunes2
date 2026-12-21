@@ -1,7 +1,13 @@
 // npm "install" script: use the prebuilt addon for this platform and Node ABI,
-// otherwise compile it, and fail the install if neither works.
+// otherwise compile it, and fail the install if neither works. The addon is
+// Linux-only: lib/ never loads it on macOS, so the install skips it there.
 const { spawnSync } = require('child_process');
 const path = require('path');
+
+if (process.platform === 'darwin') {
+  console.log('airtunes2: the native addon is not used on macOS; skipping');
+  process.exit(0);
+}
 
 const packageRoot = path.join(__dirname, '..');
 const run = (command, args) => spawnSync(command, args, { cwd: packageRoot, stdio: 'inherit', shell: process.platform === 'win32' });
