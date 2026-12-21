@@ -9,9 +9,6 @@ using namespace node;
 namespace nodeairtunes {
 
 void InitCodec(Local<Object>);
-#ifdef __APPLE__
-void InitCoreAudio(Local<Object>);
-#endif
 
 void Initialize(Local<Object> target) {
 
@@ -19,9 +16,6 @@ void Initialize(Local<Object> target) {
   HandleScope scope(isolate);
 
   InitCodec(target);
-#ifdef __APPLE__
-  InitCoreAudio(target);
-#endif
 }
 
 } // nodeairtunes namespace

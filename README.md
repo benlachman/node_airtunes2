@@ -64,7 +64,7 @@ Usage
 
 ### Build
 
-`npm install` uses the addon under `prebuilds/` when one matches the platform and Node ABI, and compiles it otherwise.
+`npm install` uses the addon under `prebuilds/` when one matches the platform and Node ABI, and compiles it otherwise. The native addon is Linux-only: on macOS the library never loads it, so the install step skips it.
 
 ### Release
 
