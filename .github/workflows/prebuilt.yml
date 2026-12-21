@@ -142,6 +142,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Refuse a tag whose commit is not on babelpod
         run: |
           git fetch origin babelpod
@@ -152,7 +153,7 @@ jobs:
           name: airtunes2-tarball
       - name: Attach the tarball and its sha256 to the release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum airtunes2-*.tgz > "$(echo airtunes2-*.tgz).sha256"
           cat airtunes2-*.sha256
