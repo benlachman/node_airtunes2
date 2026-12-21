@@ -17,6 +17,7 @@
     "binding.gyp",
     "lib",
     "prebuilds/*/airtunes.node",
+    "scripts/install.js",
     "scripts/use-prebuilt.js",
     "src"
   ],
@@ -26,7 +27,7 @@
   },
   "scripts": {
     "test": "node --test test/*.test.js",
-    "install": "node scripts/use-prebuilt.js || npm run rebuild || exit 0",
+    "install": "node scripts/install.js",
     "rebuild": "node-gyp configure build",
     "pack-release": "scripts/pack-release.sh",
     "vaportest": "node examples\\play_radio.js --host 192.168.100.12 --port 7000  --debug true --mode 1 --airplay2 1"

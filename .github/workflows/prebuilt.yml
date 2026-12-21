@@ -1,0 +1,161 @@
+name: Prebuilt addon
+
+# Builds the addon natively for linux-arm64 (the Raspberry Pi) on Node 20 and
+# Node 24, runs the tests on each, and packs one release tarball carrying both
+# prebuilts. Pushing a v* tag whose commit is on babelpod attaches the tarball
+# and its sha256 to the GitHub release for that tag, creating it if needed.
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 24]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Install dependencies and compile the addon
+        run: npm install
+      - run: npm test
+      - name: Check the addon runs on Debian trixie, the oldest target
+        run: scripts/check-libc-versions.sh build/Release/airtunes.node
+      - name: Record the ABI next to the addon
+        run: |
+          mkdir addon
+          cp build/Release/airtunes.node addon/
+          node -p process.versions.modules > addon/abi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: addon-node-${{ matrix.node }}
+          path: addon/
+
+  pack:
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: addon-node-*
+          path: addons
+      - name: Pack one tarball with both prebuilts
+        run: |
+          pairs=""
+          for directory in addons/*; do
+            pairs="$pairs $directory/airtunes.node:$(cat "$directory/abi")"
+          done
+          scripts/pack-prebuilt.sh $pairs
+      - name: Check the tarball carries both prebuilts
+        run: |
+          tar -tzf airtunes2-*.tgz | grep prebuilds/
+          for abi in 115 137; do
+            tar -tzf airtunes2-*.tgz | grep -qx "package/prebuilds/linux-arm64-node-$abi/airtunes.node" \
+              || { echo "missing prebuilds/linux-arm64-node-$abi"; exit 1; }
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: airtunes2-tarball
+          path: airtunes2-*.tgz
+
+  # Debian trixie is the oldest target (PattyPi and the AirSpin firmware image),
+  # so loading the prebuilts there proves them on the real userland.
+  install:
+    needs: pack
+    runs-on: ubuntu-24.04-arm
+    container: debian:trixie
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 24]
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends ca-certificates tar xz-utils
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: airtunes2-tarball
+      - name: Install the tarball and check it uses the prebuilt without compiling
+        run: |
+          abi=$(node -p process.versions.modules)
+          cat /etc/debian_version
+          mkdir consumer && cd consumer
+          npm init -y >/dev/null
+          npm install --foreground-scripts ../airtunes2-*.tgz 2>&1 | tee install.log
+          grep -q "using the prebuilt addon for linux-arm64-node-$abi" install.log
+          ! grep -q "node-gyp" install.log
+          node -e "require('airtunes2/build/Release/airtunes.node'); console.log('addon loads on Node', process.version, 'ABI', process.versions.modules)"
+
+  # Node 22 has no prebuilt: the install must compile, and must fail clearly
+  # when compiling is impossible.
+  fallback:
+    needs: pack
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: airtunes2-tarball
+      - name: Compiles when no prebuilt matches
+        run: |
+          mkdir compiles && cd compiles
+          npm init -y >/dev/null
+          npm install --foreground-scripts ../airtunes2-*.tgz 2>&1 | tee install.log
+          grep -q "compiling the addon with node-gyp" install.log
+          node -e "require('airtunes2/build/Release/airtunes.node')"
+      - name: Fails with one clear line when compiling is impossible
+        run: |
+          mkdir fails && cd fails
+          npm init -y >/dev/null
+          if CXX=false npm install ../airtunes2-*.tgz > install.log 2>&1; then
+            cat install.log; echo "install should have failed"; exit 1
+          fi
+          grep -F "airtunes2: no prebuilt addon matched linux-arm64 on Node ABI 127, and compiling it failed" install.log
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [pack, install, fallback]
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Refuse a tag whose commit is not on babelpod
+        run: |
+          git fetch origin babelpod
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/babelpod \
+            || { echo "$GITHUB_REF_NAME is not on babelpod"; exit 1; }
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: airtunes2-tarball
+      - name: Attach the tarball and its sha256 to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum airtunes2-*.tgz > "$(echo airtunes2-*.tgz).sha256"
+          cat airtunes2-*.sha256
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes ""
+          gh release upload "$GITHUB_REF_NAME" airtunes2-*.tgz airtunes2-*.tgz.sha256
