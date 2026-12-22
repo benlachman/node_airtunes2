@@ -1,11 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const dgram = require('dgram');
+const net = require('net');
 const { execFileSync } = require('child_process');
 const { format } = require('util');
 const RTSP = require('../lib/rtsp');
 const UDPServers = require('../lib/udp_servers');
-const { LogLimiter, packetHandler, resendRequest, timingReply } = require('../lib/udp_packets');
+const { LogLimiter, isSameAddress, limiter, packetHandler, resendRequest, timingReply } = require('../lib/udp_packets');
 const { fakeReceiver, startSending, until } = require('./fake_receiver');
 
 const HOST = '127.0.0.1';
@@ -118,13 +119,19 @@ test('the sockets of an AirPlay 2 handshake drop bad datagrams and log a flood o
     const client = new RTSP.Client(50, null, { lastSeq: 0 }, { airplay2: true });
     Object.assign(client, { status, hostip: HOST, controlPort: 0, timingPort: 0 });
     client.credentials = { encrypt: buffer => buffer, writeKey: Buffer.alloc(32) };
-    client.socket = { write() {}, destroy() {}, address: () => ({ address: HOST }) };
+    client.socket = { write() {}, destroy() {}, address: () => ({ address: HOST }), remoteAddress: '::FFFF:127.0.0.1' };
     const ends = [];
     client.on('end', (...reason) => ends.push(reason));
     await client.sendNextRequest();
     const socket = client[socketName];
     t.after(() => { client.cleanup('stopped'); socket.close(); });
     const send = t.mock.method(socket, 'send', () => {});
+    const sources = limiter.sources.size;
+    for (const message of [Buffer.alloc(1), packet]) {
+      for (const address of ['127.0.0.2', '::1', undefined]) socket.emit('message', message, { address, port: 7000 });
+    }
+    assert.strictEqual(send.mock.callCount(), 0, 'a stranger gets no reply');
+    assert.strictEqual(limiter.sources.size, sources, 'and no log line');
     for (let count = 0; count < 1000; count++) {
       for (const length of [0, 1, 31, 9000]) socket.emit('message', Buffer.alloc(length), SOURCE);
       socket.emit('message', packet, SOURCE);
@@ -134,4 +141,76 @@ test('the sockets of an AirPlay 2 handshake drop bad datagrams and log a flood o
     assert.deepStrictEqual(ends, []);
   }
   assert.strictEqual(lines.filter(text => text.startsWith('Dropped')).length, 1);
+});
+
+test('addresses are compared without an IPv4-mapped prefix, a zone or letter case', () => {
+  for (const [first, second] of [['10.0.0.1', '::ffff:10.0.0.1'], ['::FFFF:10.0.0.1', '10.0.0.1'], ['fe80::1%en0', 'fe80::1'],
+    ['fe80::1%en0', 'FE80::1%wlan0'], ['10.0.0.1', '10.0.0.1']]) {
+    assert.ok(isSameAddress(first, second) && isSameAddress(second, first), `${first} ${second}`);
+  }
+  for (const [first, second] of [['10.0.0.1', '10.0.0.11'], ['fe80::1', 'fe80::2'], ['::ffff:10.0.0.1', '::ffff:10.0.0.2'],
+    [undefined, undefined], ['', ''], ['10.0.0.1', undefined]]) {
+    assert.ok(!isSameAddress(first, second) && !isSameAddress(second, first), `${first} ${second}`);
+  }
+});
+
+// Linux accepts all of 127.0.0.0/8, macOS only 127.0.0.1, and only Linux gives each device its own port.
+const linuxOnly = { skip: process.platform !== 'linux' && 'needs Linux' };
+
+// A client over a real connection to `address`, whose handshake timing socket is open.
+async function handshakingWith(t, address, servers) {
+  const server = net.createServer(socket => { socket.on('error', () => {}); socket.resume(); });
+  await new Promise(resolve => server.listen(0, address, resolve));
+  const client = new RTSP.Client(50, null, { lastSeq: 0 }, { airplay2: true });
+  Object.assign(client, { status: 23, hostip: address, controlPort: servers.control.port, timingPort: servers.timing.port });
+  client.credentials = { encrypt: buffer => buffer };
+  client.socket = net.connect(server.address().port, address);
+  await new Promise(resolve => client.socket.once('connect', resolve));
+  client.sendNextRequest();
+  await new Promise(resolve => client.timingsocket.once('listening', resolve));
+  t.after(() => { client.cleanup('stopped'); client.timingsocket.close(); server.close(); });
+  return client;
+}
+
+async function openServers(t) {
+  const servers = new UDPServers();
+  t.after(() => servers.close());
+  await new Promise(resolve => { servers.once('ports', resolve); servers.bind(HOST); });
+  return servers;
+}
+
+// Sends timing requests from `address` to a client and counts the replies.
+async function requestTiming(t, address, client, count) {
+  const socket = dgram.createSocket('udp4');
+  t.after(() => socket.close());
+  const answered = { replies: 0 };
+  socket.on('message', () => { answered.replies += 1; });
+  await new Promise(resolve => socket.bind(0, address, resolve));
+  const { address: host, port } = client.timingsocket.address();
+  for (let index = 0; index < count; index++) await new Promise(resolve => socket.send(timingRequest(), port, host, resolve));
+  return answered;
+}
+
+test('a handshake answers its receiver but not 127.0.0.2', linuxOnly, async t => {
+  t.mock.method(console, 'log', () => {});
+  const client = await handshakingWith(t, HOST, await openServers(t));
+  let seen = 0;
+  client.timingsocket.on('message', () => { seen += 1; });
+  const stranger = await requestTiming(t, '127.0.0.2', client, 5);
+  const receiver = await requestTiming(t, HOST, client, 5);
+  await until(() => seen === 10 && receiver.replies === 5, 'the replies');
+  assert.strictEqual(stranger.replies, 0);
+  t.diagnostic(`${process.platform}: replies to the receiver ${receiver.replies}, to 127.0.0.2 ${stranger.replies}`);
+});
+
+test('two devices being set up at once have their own ports and lose no timing requests', linuxOnly, async t => {
+  t.mock.method(console, 'log', () => {});
+  const servers = await Promise.all([openServers(t), openServers(t)]);
+  const ports = servers.flatMap(({ control, timing }) => [control.port, timing.port]);
+  assert.strictEqual(new Set(ports).size, 4, `ports ${ports}`);
+  const addresses = [HOST, '127.0.0.2'];
+  const clients = await Promise.all(addresses.map((address, index) => handshakingWith(t, address, servers[index])));
+  const answers = await Promise.all(addresses.map((address, index) => requestTiming(t, address, clients[index], 20)));
+  await until(() => answers.every(({ replies }) => replies === 20), 'every reply');
+  t.diagnostic(`${process.platform}: timing ports ${servers.map(({ timing }) => timing.port)}, replies ${answers.map(({ replies }) => replies)}`);
 });

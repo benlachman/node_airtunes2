@@ -203,7 +203,7 @@ test('a failing socket of an AirPlay 2 handshake ends only that session, once', 
     const client = new RTSP.Client(50, null, { lastSeq: 0 }, { airplay2: true });
     Object.assign(client, { status, hostip: HOST, controlPort: 0, timingPort: 0 });
     client.credentials = { encrypt: buffer => buffer, writeKey: Buffer.alloc(32) };
-    client.socket = { write() {}, destroy() {}, address: () => ({ address: HOST }) };
+    client.socket = { write() {}, destroy() {}, address: () => ({ address: HOST }), remoteAddress: HOST };
     const ends = [];
     client.on('end', (...reason) => ends.push(reason));
     t.after(() => { client.clearTimeout(); client[socketName].close(); });

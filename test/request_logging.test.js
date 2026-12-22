@@ -36,7 +36,7 @@ function clientAt(t, status, options) {
   const client = new RTSP.Client(50, PASSWORD, { lastSeq: 0 }, { airplay2: true, senderId: 'x', ...options });
   Object.assign(client, { status, hostip: '127.0.0.1', announceId: '42', activeRemote: ACTIVE_REMOTE, controlPort: 0, timingPort: 0 });
   client.credentials = { encrypt: buffer => buffer, writeKey: Buffer.alloc(32) };
-  client.socket = { write: data => { if (data.length) sent.push(Buffer.from(data)); }, destroy() {}, address: () => ({ address: '127.0.0.1' }) };
+  client.socket = { write: data => { if (data.length) sent.push(Buffer.from(data)); }, destroy() {}, address: () => ({ address: '127.0.0.1' }), remoteAddress: '127.0.0.1' };
   t.after(() => {
     client.cleanup('stopped');
     for (const socket of [client.timingsocket, client.controlsocket]) { try { socket.close(); } catch (_) {} }
@@ -124,7 +124,7 @@ test('always-on lines show receiver data only as numbers', async t => {
   const lines = captureConsole(t);
   const { client } = clientAt(t, SETUP_AP2_2, {});
   await client.sendNextRequest();
-  client.controlsocket.emit('message', Buffer.from('MARKER'), {});
+  client.controlsocket.emit('message', Buffer.from('MARKER'), { address: '127.0.0.1' });
   client.sendNextRequest = () => {};
   client.status = SETUP_AP2_1;
   reply(client, bplistCreator({ eventPort: 7000, timingPort: { toString: 'MARKER', valueOf: 'MARKER' } }));
