@@ -4,6 +4,7 @@ const events = require('events');
 const net = require('net');
 const { format } = require('util');
 const bplistCreator = require('bplist-creator');
+const bplistParser = require('bplist-parser');
 const RTSP = require('../lib/rtsp');
 const AirTunesDevice = require('../lib/device_airtunes');
 const tlv = require('../lib/homekit/tlv').default;
@@ -32,7 +33,7 @@ function clientAt(t, status, options) {
   const client = new RTSP.Client(50, PASSWORD, { lastSeq: 0 }, { airplay2: true, senderId: 'x', ...options });
   Object.assign(client, { status, hostip: '127.0.0.1', announceId: '42', activeRemote: ACTIVE_REMOTE, controlPort: 0, timingPort: 0 });
   client.credentials = { encrypt: buffer => buffer, writeKey: Buffer.alloc(32) };
-  client.socket = { write: data => sent.push(Buffer.from(data)), destroy() {}, address: () => ({ address: '127.0.0.1' }) };
+  client.socket = { write: data => { if (data.length) sent.push(Buffer.from(data)); }, destroy() {}, address: () => ({ address: '127.0.0.1' }) };
   t.after(() => {
     client.cleanup('stopped');
     for (const socket of [client.timingsocket, client.controlsocket]) { try { socket.close(); } catch (_) {} }
@@ -141,31 +142,54 @@ test('a device that has to recreate its client does not turn debug on by itself'
   assert.strictEqual(device.rtsp.debug, false);
 });
 
-// Sends RECORD, which opens the event channel, without connecting anywhere.
-async function recordWithEventPort(t, eventPort) {
+// Runs an AirPlay 2 session from the SETUP reply to 'ready' with this eventPort,
+// without connecting anywhere. Every request sent is answered with a 200.
+async function sessionWithEventPort(t, eventPort) {
   const lines = captureConsole(t);
   const eventSocket = Object.assign(new events.EventEmitter(), { destroy() {}, write() {} });
   const connect = t.mock.method(net, 'connect', () => eventSocket);
-  const { client, sent } = clientAt(t, RECORD, {});
+  const { client, sent } = clientAt(t, SETUP_AP2_1, {});
   client.sharedSecret = Buffer.alloc(32, 1);
-  client.eventPort = eventPort;
-  await client.sendNextRequest(); // rejects if opening the channel throws
-  assert.match(Buffer.concat(sent).toString(), /^RECORD /, 'the session carries on');
+  let ready = false;
+  client.on('ready', () => { ready = true; });
+  await client.sendNextRequest();
+  for (let answered = 0; !ready; answered++) {
+    assert.strictEqual(sent.length, answered + 1, `the handshake stalled after ${sent.at(-1).toString().split(' ')[0]}`);
+    if (client.status === SETUP_AP2_2) client.eventPort = eventPort;
+    reply(client, bplistCreator({ timingPort: 1, streams: [{ dataPort: 1, controlPort: 1 }] }));
+    await new Promise(resolve => setImmediate(resolve)); // lets an unhandled rejection surface
+  }
+  assert.ok(sent.some(request => request.toString().startsWith('RECORD ')));
   return { lines, connect, eventSocket };
 }
 
-for (const eventPort of ['/tmp/PATH-MARKER', '7000', 0, -1, 70000, 1.5, NaN, { port: 'OBJECT-MARKER' }, undefined]) {
-  test(`eventPort ${format(eventPort)} (${typeof eventPort}) is skipped with one line`, async t => {
-    const { lines, connect } = await recordWithEventPort(t, eventPort);
+// What the plist parser makes of a 16-byte integer: an object holding a BigInt.
+function parsedSixteenByteInteger(value) {
+  const integer = Buffer.alloc(17);
+  integer[0] = 0x14;
+  integer.writeUInt32BE(value, 13);
+  const trailer = Buffer.alloc(32);
+  trailer[6] = 1; // offset size
+  trailer[7] = 1; // reference size
+  trailer[15] = 1; // object count
+  trailer[31] = 8 + integer.length; // offset table position
+  return bplistParser.parseBuffer(Buffer.concat([Buffer.from('bplist00'), integer, Buffer.from([8]), trailer]))[0];
+}
+
+for (const eventPort of ['/tmp/PATH-MARKER', '7000', 0, -1, 70000, 1.5, NaN, Infinity, 7000n, parsedSixteenByteInteger(7000),
+  { port: 'OBJECT-MARKER' }, undefined]) {
+  test(`eventPort ${format(eventPort)} (${typeof eventPort}) is skipped with one line and the session becomes ready`, async t => {
+    const { lines, connect } = await sessionWithEventPort(t, eventPort);
     assert.strictEqual(connect.mock.callCount(), 0);
     assert.deepStrictEqual(lines.errors, [SKIPPED]);
-    assert.deepStrictEqual(lines.all.filter(line => !line.startsWith('Sending RECORD')), [SKIPPED]);
+    assert.strictEqual(lines.all.filter(line => /event channel|eventPort/i.test(line)).length, 1);
+    assert.doesNotMatch(lines.all.join('\n'), /MARKER|7000/);
   });
 }
 
 for (const eventPort of [1, 65535]) {
   test(`eventPort ${eventPort} is connected to, and an error is logged by its code only`, async t => {
-    const { lines, connect, eventSocket } = await recordWithEventPort(t, eventPort);
+    const { lines, connect, eventSocket } = await sessionWithEventPort(t, eventPort);
     assert.deepStrictEqual(connect.mock.calls.map(call => call.arguments), [[eventPort, '127.0.0.1']]);
     eventSocket.emit('error', Object.assign(new Error('MARKER'), { code: 'ECONNREFUSED' }));
     assert.deepStrictEqual(lines.errors, []);

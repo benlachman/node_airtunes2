@@ -132,7 +132,7 @@ On the `AirTunes` instance these arrive as `device` events: `(deviceKey, status,
 
 #### Handshake log lines
 
-These are always written to the console, without the `debug` option. They hold only numbers, the names below and the host you passed to `add()`:
+These are always written to the console, without the `debug` option. They hold only numbers, the names below and the host you passed to `add()`, cut to 64 characters of printable ASCII:
 
 * `Event channel to <host>:<port> connected`: the AirPlay 2 event channel is open.
 * `Event channel to <host>:<port> answered its first request`: once per channel, at the first request from the receiver that we answered.

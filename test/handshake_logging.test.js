@@ -142,6 +142,12 @@ const HANDSHAKES = [
     ['OPTIONS got 401 (mode 1): digest_retry', 'OPTIONS got 401 (mode 1): bad_password']],
   ['a challenge without a password', { mode: 1, answers: { OPTIONS: [401] } }, 'no_password',
     ['OPTIONS got 401 (mode 1): no_password']],
+  ['an OPTIONS challenge in mode 0', { answers: { OPTIONS: [401, 200] } }, 'ready', ['OPTIONS got 401 (mode 0): digest_retry']],
+  ['an OPTIONS challenge in mode 2', { mode: 2, answers: { OPTIONS: [401, 200] } }, 'ready', ['OPTIONS got 401 (mode 2): digest_retry']],
+  ['repeated OPTIONS challenges without a password', { answers: { OPTIONS: [401] } }, 'no_password',
+    ['OPTIONS got 401 (mode 0): digest_retry', 'OPTIONS2 got 401 (mode 0): digest_retry', 'OPTIONS3 got 401 (mode 0): no_password']],
+  ['a mode given as a string', { mode: '2', password: PASSWORD, answers: { SETUP: [401] } }, 'auth_required',
+    ['SETUP got 401 (mode 2): auth_required']],
   ['a handshake that is accepted', { answers: {} }, 'ready', []],
 ];
 
@@ -153,13 +159,14 @@ for (const [name, options, outcome, lines] of HANDSHAKES) {
   });
 }
 
-loggingTest('a non-2xx heartbeat reply after ready is not logged', async (t, log) => {
+loggingTest('a non-2xx heartbeat reply after ready logs nothing', async (t, log) => {
   const { client } = await handshake(t, log, { answers: { OPTIONS: [200, 500] } });
   await until(() => client.status === 5, 'PLAYING');
-  const repliesBefore = log.matching('Receiving request').length;
-  client.sendHeartBeat(() => {});
-  await until(() => log.matching('Receiving request').length > repliesBefore, 'the heartbeat reply');
-  assert.deepStrictEqual(log.matching('Handshake reply'), []);
+  const linesBefore = [...log.lines];
+  let answered = false;
+  client.sendHeartBeat(() => { answered = true; });
+  await until(() => answered, 'the heartbeat reply');
+  assert.deepStrictEqual(log.lines, linesBefore);
 });
 
 for (const request of ['SETPEERS', 'FLUSH']) {
@@ -188,4 +195,15 @@ loggingTest('a 401 we neither answer nor end the session for is logged as no_act
   client.processData(header, Buffer.from(header));
   assert.deepStrictEqual(happened, []);
   assert.deepStrictEqual(log.matching('Handshake reply'), ['Handshake reply from 127.0.0.1: SETVOLUME got 401 (mode 0): no_action']);
+});
+
+loggingTest('the host in a log line is printable ASCII and at most 64 characters', (t, log) => {
+  const client = newClient(t, null, {});
+  client.hostip = `speaker\r\n\x1b[31m\u202e\x7f${'x'.repeat(100)}`;
+  client.status = RTSP.requestStates.SETUP;
+  const header = 'RTSP/1.0 500 REASON-MARKER\r\n\r\n';
+  client.processData(header, Buffer.from(header));
+  const host = `speaker[31m${'x'.repeat(53)}`;
+  assert.strictEqual(host.length, 64);
+  assert.deepStrictEqual(log.matching('Handshake reply'), [`Handshake reply from ${host}: SETUP got 500 (mode 0): refused`]);
 });
