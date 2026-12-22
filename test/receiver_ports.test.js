@@ -1,16 +1,17 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const dgram = require('dgram');
-const { format } = require('util');
+const { format, inspect } = require('util');
 const RTSP = require('../lib/rtsp');
 const UDPServers = require('../lib/udp_servers');
-const { describePort, isValidPort } = require('../lib/util');
+const { describePort, usablePort } = require('../lib/util');
 const { fakeReceiver, startSending, until } = require('./fake_receiver');
 
 const HOST = '127.0.0.1';
-const refusedLine = (name, shown) => `Refusing ${HOST}: the SETUP response had no valid ${name} port (${shown})`;
+const refusedLine = shown => `Refusing ${HOST}: the SETUP response had no valid audio port (${shown})`;
+const noSyncLine = shown => `Not sending sync packets to ${HOST}: the SETUP response had no valid control port (${shown})`;
 const timingLine = shown => `Ignoring the timing port of ${HOST}: the SETUP response had no valid timing port (${shown})`;
-const INVALID_PORTS = ['7000', 'PORT-MARKER', 0, -1, 65536, 70000, 1.5, NaN, { port: 'PORT-MARKER' }, undefined];
+const INVALID_PORTS = ['70000', '0', '', '-1', '1.5', ' 7000', '7000\n', '0x1b58', 'PORT-MARKER', 0, -1, 65536, 70000, 1.5, NaN, { port: 'PORT-MARKER' }, undefined];
 
 const portErrors = errors => errors.filter(line => !/^Skipping the event channel|DeprecationWarning/.test(line));
 // A plist entry, or nothing for undefined, which a plist cannot hold.
@@ -25,14 +26,27 @@ async function besideHealthyReceiver(t, replies, airplay2) {
   return { ...sending, ...sending.add(receiver, airplay2), receiver, healthy };
 }
 
-async function assertRefused(t, replies, airplay2, name, shown) {
+async function assertRefused(t, replies, airplay2, shown) {
   const { statuses, errors, receiver, healthy, assertUnaffected } = await besideHealthyReceiver(t, replies, airplay2);
   await until(() => statuses().includes('stopped'), 'the refusal');
   await assertUnaffected(healthy);
-  assert.deepStrictEqual(portErrors(errors), [refusedLine(name, shown)]); // says why, so check it first
+  assert.deepStrictEqual(portErrors(errors), [refusedLine(shown)]); // says why, so check it first
   assert.deepStrictEqual(statuses(), ['refused', 'stopped']);
   assert.ok(!receiver.methods.includes('RECORD'));
   assert.strictEqual(receiver.audioPackets.length, 0);
+}
+
+async function assertPlaysWithoutSync(t, replies, airplay2, shown) {
+  const { device, statuses, errors, receiver, healthy, assertUnaffected } = await besideHealthyReceiver(t, replies, airplay2);
+  const send = t.mock.method(device.udpServers.control.socket, 'send');
+  await until(() => receiver.audioPackets.length > 5, 'audio');
+  device.onSyncNeeded(1); // the pool never calls this without a control port, but others may
+  await assertUnaffected(healthy);
+  assert.ok(statuses().includes('ready'));
+  assert.ok(!statuses().includes('stopped'));
+  assert.strictEqual(device.controlPort, null);
+  assert.strictEqual(send.mock.callCount(), 0);
+  assert.deepStrictEqual(portErrors(errors), [noSyncLine(shown)]);
 }
 
 async function assertPlays(t, replies, airplay2, timingShown) {
@@ -43,12 +57,33 @@ async function assertPlays(t, replies, airplay2, timingShown) {
   assert.ok(receiver.audioPackets.every(packet => packet.length > 20 && packet[0] === 0x80));
   assert.ok(receiver.controlPackets.every(packet => packet.length === 20 && packet.readUInt16BE(0) === 0x80d4));
   assert.deepStrictEqual(portErrors(errors), []);
-  if (timingShown) assert.strictEqual(logged.filter(line => line === timingLine(timingShown)).length, 1);
+  const ignored = logged.filter(line => line.startsWith('Ignoring the timing port'));
+  assert.deepStrictEqual(ignored, timingShown ? [timingLine(timingShown)] : []);
 }
 
-test('isValidPort accepts only integers from 1 to 65535', () => {
-  for (const port of [1, 7000, 65535]) assert.strictEqual(isValidPort(port), true);
-  for (const port of [...INVALID_PORTS, null, true, Infinity, 7000n, [7000]]) assert.strictEqual(isValidPort(port), false, format(port));
+test('usablePort gives a number from 1 to 65535, also for a string of digits, or null', () => {
+  for (const port of [1, 7000, 65535]) {
+    assert.strictEqual(usablePort(port), port);
+    assert.strictEqual(usablePort(String(port)), port);
+  }
+  assert.strictEqual(usablePort('007000'), 7000);
+  for (const port of [...INVALID_PORTS, '65536', '9'.repeat(400), null, true, Infinity, 7000n, [7000], ['7000'], new String('7000')]) {
+    assert.strictEqual(usablePort(port), null, format(port));
+  }
+});
+
+test('AirPlay 2 ports sent as strings of digits are used as numbers', async t => {
+  const { device, receiver, statuses, errors, logged, healthy, assertUnaffected } = await besideHealthyReceiver(t, {
+    setup1: ports => ({ eventPort: 0, timingPort: String(ports.timing) }),
+    setup2: ports => ({ streams: [{ dataPort: String(ports.audio), controlPort: String(ports.control) }] }),
+  }, true);
+  await until(() => receiver.audioPackets.length > 5 && receiver.controlPackets.length > 5, 'audio and syncs');
+  await assertUnaffected(healthy);
+  assert.ok(statuses().includes('ready'));
+  assert.deepStrictEqual([device.serverPort, device.controlPort, device.timingPort],
+    [receiver.ports.audio, receiver.ports.control, receiver.ports.timing]);
+  assert.deepStrictEqual(portErrors(errors), []);
+  assert.ok(logged.includes(`timing port ok ${receiver.ports.timing}`));
 });
 
 test('describePort shows only numbers', () => {
@@ -59,30 +94,31 @@ test('describePort shows only numbers', () => {
 
 for (const port of INVALID_PORTS) {
   const shown = typeof port === 'number' ? String(port) : port === undefined ? 'missing' : typeof port;
-  test(`AirPlay 2 dataPort ${format(port)} (${typeof port}) refuses only that receiver`, t =>
-    assertRefused(t, { setup2: ports => ({ streams: [{ ...entry('dataPort', port), controlPort: ports.control }] }) }, true, 'audio', shown));
+  const timingShown = [undefined, 0, '0'].includes(port) ? undefined : shown;
+  test(`AirPlay 2 dataPort ${inspect(port)} (${typeof port}) refuses only that receiver`, t =>
+    assertRefused(t, { setup2: ports => ({ streams: [{ ...entry('dataPort', port), controlPort: ports.control }] }) }, true, shown));
 
-  test(`AirPlay 2 controlPort ${format(port)} (${typeof port}) refuses only that receiver`, t =>
-    assertRefused(t, { setup2: ports => ({ streams: [{ dataPort: ports.audio, ...entry('controlPort', port) }] }) }, true, 'control', shown));
+  test(`AirPlay 2 controlPort ${inspect(port)} (${typeof port}) plays without sync packets`, t =>
+    assertPlaysWithoutSync(t, { setup2: ports => ({ streams: [{ dataPort: ports.audio, ...entry('controlPort', port) }] }) }, true, shown));
 
-  test(`AirPlay 2 timingPort ${format(port)} (${typeof port}) is ignored`, t =>
-    assertPlays(t, { setup1: () => ({ eventPort: 0, ...entry('timingPort', port) }) }, true, shown));
+  test(`AirPlay 2 timingPort ${inspect(port)} (${typeof port}) is ignored`, t =>
+    assertPlays(t, { setup1: () => ({ eventPort: 0, ...entry('timingPort', port) }) }, true, timingShown));
 }
 
 for (const [name, reply] of [['no streams', {}], ['empty streams', { streams: [] }]]) {
-  test(`an AirPlay 2 SETUP reply with ${name} refuses only that receiver`, t => assertRefused(t, { setup2: () => reply }, true, 'audio', 'missing'));
+  test(`an AirPlay 2 SETUP reply with ${name} refuses only that receiver`, t => assertRefused(t, { setup2: () => reply }, true, 'missing'));
 }
 
 for (const port of ['0', '65536', '70000', '9'.repeat(400)]) {
   const shown = String(Number(port));
   test(`AirPlay 1 server_port=${shown} refuses only that receiver`, t =>
-    assertRefused(t, { transport: ports => `server_port=${port};control_port=${ports.control}` }, false, 'audio', shown));
+    assertRefused(t, { transport: ports => `server_port=${port};control_port=${ports.control}` }, false, shown));
 
-  test(`AirPlay 1 control_port=${shown} refuses only that receiver`, t =>
-    assertRefused(t, { transport: ports => `server_port=${ports.audio};control_port=${port}` }, false, 'control', shown));
+  test(`AirPlay 1 control_port=${shown} plays without sync packets`, t =>
+    assertPlaysWithoutSync(t, { transport: ports => `server_port=${ports.audio};control_port=${port}` }, false, shown));
 
   test(`AirPlay 1 timing_port=${shown} is ignored`, t =>
-    assertPlays(t, { transport: ports => `server_port=${ports.audio};control_port=${ports.control};timing_port=${port}` }, false, shown));
+    assertPlays(t, { transport: ports => `server_port=${ports.audio};control_port=${ports.control};timing_port=${port}` }, false, port === '0' ? undefined : shown));
 }
 
 test('an AirPlay 1 port followed by other text is still read up to the text', t =>
@@ -92,13 +128,13 @@ test('an AirPlay 1 port followed by other text is still read up to the text', t 
 for (const value of ['', '-1', 'NaN', 'PORT-MARKER', undefined]) {
   const field = name => value === undefined ? '' : `${name}=${value};`;
   test(`AirPlay 1 server_port=${value} refuses only that receiver`, t =>
-    assertRefused(t, { transport: ports => `${field('server_port')}control_port=${ports.control}` }, false, 'audio', 'missing'));
+    assertRefused(t, { transport: ports => `${field('server_port')}control_port=${ports.control}` }, false, 'missing'));
 
-  test(`AirPlay 1 control_port=${value} refuses only that receiver`, t =>
-    assertRefused(t, { transport: ports => `${field('control_port')}server_port=${ports.audio}` }, false, 'control', 'missing'));
+  test(`AirPlay 1 control_port=${value} plays without sync packets`, t =>
+    assertPlaysWithoutSync(t, { transport: ports => `${field('control_port')}server_port=${ports.audio}` }, false, 'missing'));
 
   test(`AirPlay 1 timing_port=${value} is ignored`, t =>
-    assertPlays(t, { transport: ports => `${field('timing_port')}server_port=${ports.audio};control_port=${ports.control}` }, false, 'missing'));
+    assertPlays(t, { transport: ports => `${field('timing_port')}server_port=${ports.audio};control_port=${ports.control}` }, false));
 }
 
 for (const airplay2 of [false, true]) {

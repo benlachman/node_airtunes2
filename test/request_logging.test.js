@@ -179,7 +179,7 @@ function parsedSixteenByteInteger(value) {
   return bplistParser.parseBuffer(Buffer.concat([Buffer.from('bplist00'), integer, Buffer.from([8]), trailer]))[0];
 }
 
-for (const eventPort of ['/tmp/PATH-MARKER', '7000', 0, -1, 65536, 70000, 1.5, NaN, Infinity, 7000n, parsedSixteenByteInteger(7000),
+for (const eventPort of ['/tmp/PATH-MARKER', '70000', '7000 ', 0, -1, 65536, 70000, 1.5, NaN, Infinity, 7000n, parsedSixteenByteInteger(7000),
   { port: 'OBJECT-MARKER' }, [7000], true, null, undefined]) {
   test(`eventPort ${format(eventPort)} (${typeof eventPort}) is skipped with one line and the session becomes ready`, async t => {
     const { lines, connect } = await sessionWithEventPort(t, eventPort);
@@ -190,10 +190,10 @@ for (const eventPort of ['/tmp/PATH-MARKER', '7000', 0, -1, 65536, 70000, 1.5, N
   });
 }
 
-for (const eventPort of [1, 65535]) {
-  test(`eventPort ${eventPort} is connected to, and an error is logged by its code only`, async t => {
+for (const eventPort of [1, 65535, '7000']) {
+  test(`eventPort ${format(eventPort)} is connected to, and an error is logged by its code only`, async t => {
     const { lines, connect, eventSocket } = await sessionWithEventPort(t, eventPort);
-    assert.deepStrictEqual(connect.mock.calls.map(call => call.arguments), [[eventPort, '127.0.0.1']]);
+    assert.deepStrictEqual(connect.mock.calls.map(call => call.arguments), [[Number(eventPort), '127.0.0.1']]);
     eventSocket.emit('error', Object.assign(new Error('MARKER'), { code: 'ECONNREFUSED' }));
     assert.deepStrictEqual(lines.errors, []);
     assert.ok(lines.all.includes('eventsocket.error ECONNREFUSED'));
