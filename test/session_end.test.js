@@ -151,20 +151,68 @@ for (const [event, airplay2, options] of [['need_password', true, { txt: PASSWOR
   });
 }
 
-test('a status listener that throws on a stop is logged, and leaves no handle open', async t => {
-  const receiver = await fakeReceiver(t);
+// The same endings with a 'stopped' listener that throws: one line each, nothing
+// uncaught, nothing left open.
+async function assertThrowingListenerContained(t, name, ending, airplay2) {
+  let connection, held;
+  const receiver = await fakeReceiver(t, { respond: (request, socket) => {
+    connection = socket;
+    if (request === ending.refused) return '500 No\r\n';
+    if (request === ending.unanswered) { held = true; return false; }
+  } });
   const { add, audioOut, errors, fatal } = startSending(t);
+  const { rtsp_timeout } = config;
+  config.rtsp_timeout = ending.timeout ?? rtsp_timeout;
+  t.after(() => { config.rtsp_timeout = rtsp_timeout; });
   const assertClosed = watchSockets(t), before = await handlesAfter(50);
-  const { device } = add(receiver, false);
-  await until(() => device.audioCallback, 'ready');
-  device.on('status', () => { throw new Error('MARKER'); });
-  device.stop();
+  for (let cycle = 0; cycle < 3; cycle++) {
+    held = false;
+    const { device } = add(receiver, airplay2);
+    let stopped = false, ready = false, finished = false;
+    device.on('status', status => {
+      ready ||= status === 'ready';
+      if (status !== 'stopped') return;
+      stopped = true;
+      throw new Error('MARKER');
+    });
+    if (ending.end) {
+      if (!ending.immediately) await until(() => ending.unanswered ? held : ready && device.audioCallback, name);
+      ending.end({ device, connection });
+    }
+    await until(() => stopped, 'the end');
+    assert.strictEqual(device.rtsp, null);
+    assert.strictEqual(device.listenerCount('status'), 0);
+  }
   assert.deepStrictEqual(await handlesAfter(100), before);
   assertClosed();
   assert.strictEqual(audioOut.listenerCount('packet'), 0);
-  assert.deepStrictEqual(errorsOf(errors), ['RTSP cleanup error from 127.0.0.1: Error']);
+  assert.deepStrictEqual(errorsOf(errors).filter(line => /cleanup/.test(line)), Array(3).fill('RTSP cleanup error from 127.0.0.1: Error'));
   assert.deepStrictEqual(fatal, []);
-});
+}
+
+for (const [name, ending] of Object.entries(ENDINGS).filter(([, { skipped }]) => !skipped)) {
+  for (const airplay2 of ending.airplay2Only ? [true] : [false, true]) {
+    test(`a listener that throws after ${name} is contained, AirPlay ${airplay2 ? 2 : 1}`, t =>
+      assertThrowingListenerContained(t, name, ending, airplay2));
+  }
+}
+
+for (const failing of ['status', 'error']) {
+  test(`a '${failing}' listener that throws after the UDP ports cannot be bound is contained`, async t => {
+    const { add, errors, fatal } = startSending(t);
+    const { device } = add(await fakeReceiver(t), false);
+    const statuses = [];
+    device.on('error', () => { if (failing === 'error') throw new Error('MARKER'); });
+    device.on('status', status => { statuses.push(status); if (failing === 'status') throw new Error('MARKER'); });
+    device.udpServers.bindFailed(FAKE_ERROR);
+    await until(() => statuses.includes('stopped'), 'the end');
+    await handlesAfter(50);
+    assert.deepStrictEqual(statuses, ['stopped']);
+    assert.strictEqual(device.rtsp, null);
+    assert.strictEqual(errorsOf(errors).filter(line => /^RTSP cleanup error from 127\.0\.0\.1: Error$/.test(line)).length, 1);
+    assert.deepStrictEqual(fatal, []);
+  });
+}
 
 test('pairing with a password still reaches ready', async t => {
   const receiver = await fakeReceiver(t, { password: 'secret' });
