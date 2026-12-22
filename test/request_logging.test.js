@@ -17,6 +17,7 @@ const PASSWORD = 'PASSWORD-MARKER';
 const ACTIVE_REMOTE = '123456789';
 const CHALLENGE = 'RTSP/1.0 401 Unauthorized\r\nWWW-Authenticate: Digest realm="REALM-MARKER", nonce="NONCE-MARKER"\r\n\r\n';
 const SKIPPED = 'Skipping the event channel for 127.0.0.1: the SETUP response had no valid eventPort';
+const describe = port => typeof port === 'number' ? String(port) : port == null ? 'missing' : typeof port;
 
 function captureConsole(t) {
   const lines = { all: [], errors: [] };
@@ -130,7 +131,7 @@ test('always-on lines show receiver data only as numbers', async t => {
   client.status = PAIR_SETUP_1;
   reply(client, tlv.encode(tlv.Tag.BackOff, Buffer.from([30, 0]), tlv.Tag.Salt, SALT, tlv.Tag.PublicKey, PUBLIC_KEY));
   assert.ok(lines.all.includes('controlsocket.data 6'));
-  assert.ok(lines.all.includes('timing port ok not a number'));
+  assert.ok(lines.all.includes('Ignoring the timing port of 127.0.0.1: the SETUP response had no valid timing port (object)'));
   assert.ok(lines.all.some(line => line.includes('Try again in 30 seconds')));
   assert.doesNotMatch(lines.all.join('\n'), /MARKER|<Buffer/);
 });
@@ -183,9 +184,9 @@ for (const eventPort of ['/tmp/PATH-MARKER', '7000', 0, -1, 65536, 70000, 1.5, N
   test(`eventPort ${format(eventPort)} (${typeof eventPort}) is skipped with one line and the session becomes ready`, async t => {
     const { lines, connect } = await sessionWithEventPort(t, eventPort);
     assert.strictEqual(connect.mock.callCount(), 0);
-    assert.deepStrictEqual(lines.errors, [SKIPPED]);
+    assert.deepStrictEqual(lines.errors, [`${SKIPPED} (${describe(eventPort)})`]);
     assert.strictEqual(lines.all.filter(line => /event channel|eventPort/i.test(line)).length, 1);
-    assert.doesNotMatch(lines.all.join('\n'), /MARKER|7000/);
+    assert.doesNotMatch(lines.all.join('\n'), typeof eventPort === 'number' ? /MARKER/ : /MARKER|7000/);
   });
 }
 

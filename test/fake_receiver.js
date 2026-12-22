@@ -1,9 +1,14 @@
 // A local AirPlay receiver for tests: it accepts the whole handshake (AirPlay 1,
 // or AirPlay 2 with transient pairing) and records the UDP packets it is sent.
+const assert = require('node:assert');
 const crypto = require('crypto');
 const dgram = require('dgram');
+const events = require('events');
 const net = require('net');
+const { format } = require('util');
 const bplistCreator = require('bplist-creator');
+const Devices = require('../lib/devices');
+const { udp_default_port } = require('../lib/config');
 const tlv = require('../lib/homekit/tlv').default;
 const enc = require('../lib/homekit/encryption').default;
 const { Credentials } = require('../lib/homekit/credentials');
@@ -42,11 +47,17 @@ function finishPairing(body) {
 
 async function udpSocket(t) {
   const socket = dgram.createSocket('udp4');
+  await new Promise(resolve => socket.bind(0, '127.0.0.1', resolve));
+  // On macOS the library binds the ports from udp_default_port up, so leave them free
+  const { port } = socket.address();
+  if (port >= udp_default_port && port < udp_default_port + 10) {
+    socket.close();
+    return udpSocket(t);
+  }
   const packets = [];
   socket.on('message', packet => packets.push(packet));
-  await new Promise(resolve => socket.bind(0, '127.0.0.1', resolve));
   t.after(() => socket.close());
-  return { port: socket.address().port, packets };
+  return { port, packets };
 }
 
 // `transport(ports)` gives the AirPlay 1 Transport header; `setup1(ports)` and
@@ -94,4 +105,56 @@ async function fakeReceiver(t, { transport, setup1, setup2 } = {}) {
   return { port: server.address().port, ports, methods, audioPackets: audio.packets, controlPackets: control.packets };
 }
 
-module.exports = { fakeReceiver };
+async function until(condition, what) {
+  const deadline = Date.now() + 10000;
+  while (!condition()) {
+    assert.ok(Date.now() < deadline, `timed out waiting for ${what}`);
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
+// The device pool with a sender that emits a packet and a sync every few
+// milliseconds. Fails the test on any uncaught exception or unhandled rejection.
+function startSending(t) {
+  const errors = [], logged = [], fatal = [], statuses = {};
+  t.mock.method(console, 'log', (...args) => logged.push(format(...args)));
+  t.mock.method(console, 'error', (...args) => errors.push(format(...args)));
+  const onFatal = error => fatal.push(error);
+  process.on('uncaughtException', onFatal);
+  process.on('unhandledRejection', onFatal);
+
+  const audioOut = Object.assign(new events.EventEmitter(), { lastSeq: 0 });
+  const devices = new Devices(audioOut);
+  devices.init();
+  devices.on('status', (key, status, detail) => (statuses[key] ??= []).push(detail === '' ? status : [status, detail]));
+  let seq = 0;
+  const timer = setInterval(() => {
+    seq += 1;
+    audioOut.emit('need_sync', seq);
+    audioOut.emit('packet', { seq, timestamp: seq * 352, pcm: Buffer.alloc(1408), alac: null });
+  }, 5);
+  const added = [], audioSockets = [];
+  t.after(() => {
+    clearInterval(timer);
+    for (const device of added) device.rtsp?.cleanup('stopped');
+    for (const socket of audioSockets) socket.close(); // cleanup() leaves it open
+    process.off('uncaughtException', onFatal);
+    process.off('unhandledRejection', onFatal);
+  });
+  const add = (receiver, airplay2) => {
+    const device = devices.add('airtunes', '127.0.0.1', { port: receiver.port, airplay2, txt: [] });
+    added.push(device);
+    audioSockets.push(device.audioSocket);
+    return { device, statuses: () => statuses[device.key] ?? [] };
+  };
+  // Another receiver still gets audio and syncs from now on, and nothing was fatal.
+  const assertUnaffected = async other => {
+    const audio = other.audioPackets.length, control = other.controlPackets.length;
+    await until(() => other.audioPackets.length > audio + 5 && other.controlPackets.length > control + 5, 'the other receiver');
+    assert.deepStrictEqual(fatal, []);
+    assert.doesNotMatch([...errors, ...logged].join('\n'), /MARKER/);
+  };
+  return { add, errors, logged, assertUnaffected };
+}
+
+module.exports = { fakeReceiver, startSending, until };

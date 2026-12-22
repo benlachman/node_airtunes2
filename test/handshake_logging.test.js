@@ -119,7 +119,7 @@ async function handshake(t, log, { mode = 0, password = null, answers }) {
   const { port } = await listen(t, socket => socket.on('data', data => {
     const codes = answers[data.toString().split(' ')[0]] ?? [200];
     const code = codes.length > 1 ? codes.shift() : codes[0];
-    socket.write(`RTSP/1.0 ${code} REASON-MARKER\r\n${HOSTILE_HEADERS}\r\nSession: 1\r\n\r\n`);
+    socket.write(`RTSP/1.0 ${code} REASON-MARKER\r\n${HOSTILE_HEADERS}\r\nSession: 1\r\nTransport: server_port=1;control_port=1\r\n\r\n`);
   }));
   const client = newClient(t, password, { mode });
   let outcome;
