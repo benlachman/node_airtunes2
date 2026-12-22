@@ -130,6 +130,22 @@ The handshake requests are SETUP, SETUP_AP2_1, SETUP_AP2_2 and RECORD in every m
 
 On the `AirTunes` instance these arrive as `device` events: `(deviceKey, status, detail)`, where `detail` is the response code for `'auth_required'` and `'refused'`.
 
+#### Handshake log lines
+
+These are always written to the console, without the `debug` option. They hold only numbers, the names below and the host you passed to `add()`:
+
+* `Event channel to <host>:<port> connected`: the AirPlay 2 event channel is open.
+* `Event channel to <host>:<port> answered its first request`: once per channel, at the first request from the receiver that we answered.
+* `Event channel to <host>:<port> closed, requests answered: <count>`: once per connected channel, however it ends. 0 means the receiver never asked. It is not written if the process exits without stopping the device.
+* `Event channel to <host>:<port> closed without connecting`: replaces the line above when the connection was never made.
+* `Event channel error from <host>: <reason>`: a request could not be decrypted or read, so the channel is closed. The reason is one of our own fixed messages.
+* `Handshake reply from <host>: <request> got <code> (mode <mode>): <action>`: a non-2xx reply before `'ready'`, at most once per request sent. `<request>` is our name for it (such as `SETUP_AP2_1`), `<code>` is clamped to 100-599, and `<action>` is one of:
+  * `refused`, `auth_required`: the session ends with that status.
+  * `busy`, `no_password`, `bad_password`: the session ends with that error.
+  * `digest_retry`: we answer the digest challenge.
+  * `ignored`: the status code has no effect and the reply is handled like a 200, as for SETPEERS and FLUSH in mode 0. A pairing reply without usable data still ends the session.
+  * `no_action`: a 401 with no password set, in mode 0, on a request where it is not `auth_required`. We neither carry on nor end the session.
+
 They also emit `'error'` events. After an error, a device will no longer emit any events.
 
 * `'timeout'`: The device did not reply within `'config.rtsp_timeout'`.
