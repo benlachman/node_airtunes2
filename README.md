@@ -145,10 +145,12 @@ These are always written to the console, without the `debug` option. They hold o
 * `Ignoring the timing port of <host>: the SETUP response had no valid timing port (<port>)`: nothing is sent to that port anyway. Not written if the port was missing or 0, which is common.
 * `Ending the session with <host>: UDP socket error <code>`: a UDP socket of this session failed. Other sessions carry on.
 * `Dropped a malformed packet on the <socket> socket: <count> bytes`: at most once in 10 minutes for each source address and socket, and for at most 16 of those in the whole process. `<socket>` is `timing`, `control`, `handshake timing` or `handshake control`.
+* `<count> more malformed packets dropped`: at the end of each 10 minutes in which malformed packets were dropped without a line of their own. Not written if the process exits first.
+* `Receiver <host> asked for <count> packets to be resent, in <requests> requests`: once, at the end of every session that reached `'ready'`, also when both are 0. Lost packets are never resent, so this only tells how many the receiver missed. A request counts for at most 100 packets. Requests are recognised by the receiver's address, so the counts stay 0 if `<host>` is a name. On macOS, where devices share ports, a request may be counted for another device or not at all.
 
 The timing and control sockets ignore packets from any address but the receiver's, without a log line. On macOS all devices use the same timing port, so when two receivers connect at the same moment, one's timing requests can be ignored until the other's handshake ends. On Linux each device has its own port.
 * `Sending <method> <uri> CSeq <number>`: for the OPTIONS digest, AirPlay 2 SETUP and AirPlay 2 RECORD requests. The URI is `*` or our own address and session number. With `debug` the request's headers follow. The values of `Authorization`, `WWW-Authenticate` and `Active-Remote`, and pairing bodies, are never logged.
-* `RTSP error from <host>: <reason>`: a reply could not be handled, so the session ends. The reason is one of our own fixed messages or just the error's type; `debug` adds the whole error.
+* `RTSP error from <host>: <reason>`: a reply could not be handled or the next request could not be made, so the session ends. The reason is one of our own fixed messages or just the error's type; `debug` adds the whole error.
 * `Handshake reply from <host>: <request> got <code> (mode <mode>): <action>`: a non-2xx reply before `'ready'`, at most once per request sent. `<request>` is our name for it (such as `SETUP_AP2_1`), `<code>` is clamped to 100-599, and `<action>` is one of:
   * `refused`, `auth_required`: the session ends with that status.
   * `busy`, `no_password`, `bad_password`: the session ends with that error.
@@ -164,7 +166,7 @@ They also emit `'error'` events. After an error, a device will no longer emit an
 * `'disconnected'`: The device closed the connection. This usually happens at the user's request.
 * `'need_password'`: The device demands a password, but none was passed.
 * `'bad_password'`: The device refused the given password.
-* `'udp_ports'`: Could not bind UDP ports (these are required by AirPort v2).
+* `'udp_ports'`: Could not bind UDP ports (these are required by AirPort v2). Only emitted if there is an `'error'` listener; `'stopped'` follows either way.
 * `'rtsp_socket'`: Another unhandled RTSP error.
 
 You can stop a device with:
@@ -247,7 +249,7 @@ AirTunes v2 uses [RTP](http://en.wikipedia.org/wiki/Real-time_Transport_Protocol
 
 On the client (us):
 
-* Control: Used to send synchronization events and to receive information about resend packets.
+* Control: Used to send synchronization events and to receive requests for lost packets, which are counted but not answered.
 * Timing: Devices send queries to this port to synchronize their clocks with the client. The format follows [NTP](http://en.wikipedia.org/wiki/Network_Time_Protocol).
 
 On the device:

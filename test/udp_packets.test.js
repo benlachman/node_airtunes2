@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const dgram = require('dgram');
 const net = require('net');
+const path = require('path');
 const { execFileSync } = require('child_process');
 const { format } = require('util');
 const RTSP = require('../lib/rtsp');
@@ -66,7 +67,33 @@ test('a flood from forged sources logs a bounded number of lines and keeps a bou
   assert.strictEqual(lines.length, 16);
   now += 1;
   for (let count = 0; count < 1000; count++) handlers[0](Buffer.alloc(3), SOURCE);
-  assert.strictEqual(lines.length, 17, 'one source is logged once per period');
+  assert.strictEqual(lines.length, 18, 'one source is logged once per period');
+  assert.strictEqual(lines[16], '199984 more malformed packets dropped');
+  now += 10 * 60 * 1000;
+  assert.ok(limiter.allows('timing', HOST));
+  assert.deepStrictEqual(lines.slice(18), ['999 more malformed packets dropped']);
+  now += 10 * 60 * 1000;
+  assert.ok(limiter.allows('timing', HOST));
+  assert.strictEqual(lines.length, 19, 'no line when none were dropped');
+});
+
+test('the count of dropped packets is written when the period ends, without another packet', async t => {
+  const lines = [];
+  t.mock.method(console, 'log', (...args) => lines.push(format(...args)));
+  const handler = packetHandler('timing', message => message.length > 1, new LogLimiter({ period: 50 }));
+  for (const length of [1, 1, 1, 2]) handler(Buffer.alloc(length), SOURCE);
+  assert.strictEqual(lines.length, 1);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.deepStrictEqual(lines.slice(1), ['2 more malformed packets dropped']);
+});
+
+test('a pending count of dropped packets does not keep the process alive', () => {
+  const output = execFileSync(process.execPath, ['-e', `
+    const { packetHandler } = require('./lib/udp_packets');
+    const handler = packetHandler('timing', () => false);
+    for (let count = 0; count < 3; count++) handler(Buffer.alloc(1), { address: '${HOST}' });`],
+  { cwd: path.join(__dirname, '..'), timeout: 20000 }).toString();
+  assert.strictEqual(output, 'Dropped a malformed packet on the timing socket: 1 bytes\n');
 });
 
 // The datagrams come from another process on an address in `hosts`, not from the receiver.
@@ -75,8 +102,6 @@ test('hostile datagrams from a known address do not disturb a playing receiver o
   const { add, errors, logged, assertUnaffected } = startSending(t);
   const attacked = add(receiver, true), healthy = add(other, false);
   await until(() => receiver.audioPackets.length > 5 && healthy.statuses().includes('ready'), 'both receivers');
-  const resends = [];
-  attacked.device.udpServers.on('resendRequested', (seq, count) => resends.push(count));
   const seen = { control: 0, timing: 0 };
   for (const name of ['control', 'timing']) {
     for (const { device } of [attacked, healthy]) device.udpServers[name].socket.on('message', () => { seen[name] += 1; });
@@ -95,7 +120,8 @@ test('hostile datagrams from a known address do not disturb a playing receiver o
   await assertUnaffected(receiver);
   await assertUnaffected(other);
   for (const { statuses } of [attacked, healthy]) assert.ok(statuses().includes('ready') && !statuses().includes('stopped'));
-  assert.ok(resends.every(count => count <= 100));
+  const { resendRequests, resendPackets } = attacked.device.udpServers;
+  assert.ok(resendPackets <= 100 * resendRequests);
   assert.ok(logged.filter(line => line.startsWith('Dropped')).length <= 2);
   assert.deepStrictEqual(errors.filter(line => !/^Skipping the event channel|DeprecationWarning/.test(line)), []);
 });
@@ -109,6 +135,30 @@ test('a timing request to the real socket is still answered', async t => {
   servers.timing.socket.emit('message', timingRequest(), receiver.address());
   assert.deepStrictEqual((await replied).subarray(8, 16), sentTime);
 });
+
+// Each of these datagrams comes from the receiver's own address.
+for (const [name, counts, packets, requests] of [['none', [], 0, 0], ['some', [3, 0, 65535], 103, 3]]) {
+  test(`a session that was ready ends with the count of packets asked to be resent: ${name}`, async t => {
+    const receiver = await fakeReceiver(t), refusing = await fakeReceiver(t, { respond: request => request === 'SETUP' ? '500 No\r\n' : undefined });
+    const { add, logged } = startSending(t);
+    const refused = add(refusing, false);
+    await until(() => refused.statuses().includes('stopped'), 'the refusal');
+    const { device, statuses } = add(receiver, false);
+    await until(() => statuses().includes('ready'), 'ready');
+    const { control } = device.udpServers, socket = dgram.createSocket('udp4');
+    t.after(() => socket.close());
+    let seen = 0;
+    control.socket.on('message', () => { seen += 1; });
+    const datagrams = [...counts.map(resend), resend(9).subarray(0, 7), Buffer.from([0x80, 0xd6, 0, 1, 0, 9, 0, 2])];
+    for (const datagram of datagrams) socket.send(datagram, control.port, HOST);
+    await until(() => seen === datagrams.length, 'the datagrams');
+    assert.deepStrictEqual(logged.filter(line => line.startsWith('Receiver')), []);
+    device.stop();
+    device.stop();
+    assert.deepStrictEqual(logged.filter(line => line.startsWith('Receiver')),
+      [`Receiver ${HOST} asked for ${packets} packets to be resent, in ${requests} requests`]);
+  });
+}
 
 test('the sockets of an AirPlay 2 handshake drop bad datagrams and log a flood of good ones once', async t => {
   const lines = [];
@@ -124,7 +174,7 @@ test('the sockets of an AirPlay 2 handshake drop bad datagrams and log a flood o
     client.on('end', (...reason) => ends.push(reason));
     await client.sendNextRequest();
     const socket = client[socketName];
-    t.after(() => { client.cleanup('stopped'); socket.close(); });
+    t.after(() => { client.cleanup('stopped'); });
     const send = t.mock.method(socket, 'send', () => {});
     const sources = limiter.sources.size;
     for (const message of [Buffer.alloc(1), packet]) {
@@ -168,7 +218,7 @@ async function handshakingWith(t, address, servers) {
   await new Promise(resolve => client.socket.once('connect', resolve));
   client.sendNextRequest();
   await new Promise(resolve => client.timingsocket.once('listening', resolve));
-  t.after(() => { client.cleanup('stopped'); client.timingsocket.close(); server.close(); });
+  t.after(() => { client.cleanup('stopped'); server.close(); });
   return client;
 }
 
@@ -190,6 +240,21 @@ async function requestTiming(t, address, client, count) {
   for (let index = 0; index < count; index++) await new Promise(resolve => socket.send(timingRequest(), port, host, resolve));
   return answered;
 }
+
+test('a handshake answers its receiver at its plain address, however the source is written', async t => {
+  t.mock.method(console, 'log', () => {});
+  const client = await handshakingWith(t, HOST, await openServers(t)), receiver = dgram.createSocket('udp4');
+  t.after(() => receiver.close());
+  const ends = [];
+  client.on('end', (...reason) => ends.push(reason));
+  let replies = 0;
+  receiver.on('message', () => { replies += 1; });
+  await new Promise(resolve => receiver.bind(0, HOST, resolve));
+  const { port } = receiver.address();
+  for (const address of [HOST, `${HOST}%lo0`, `::ffff:${HOST}`]) client.timingsocket.emit('message', timingRequest(), { address, port });
+  await until(() => replies === 3 || ends.length, 'the replies');
+  assert.deepStrictEqual(ends, []);
+});
 
 test('a handshake answers its receiver but not 127.0.0.2', linuxOnly, async t => {
   t.mock.method(console, 'log', () => {});
