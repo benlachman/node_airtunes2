@@ -1,7 +1,9 @@
 const test = require('node:test');
 const assert = require('node:assert');
 const events = require('events');
+const fs = require('fs');
 const net = require('net');
+const path = require('path');
 const { format } = require('util');
 const bplistCreator = require('bplist-creator');
 const bplistParser = require('bplist-parser');
@@ -176,8 +178,8 @@ function parsedSixteenByteInteger(value) {
   return bplistParser.parseBuffer(Buffer.concat([Buffer.from('bplist00'), integer, Buffer.from([8]), trailer]))[0];
 }
 
-for (const eventPort of ['/tmp/PATH-MARKER', '7000', 0, -1, 70000, 1.5, NaN, Infinity, 7000n, parsedSixteenByteInteger(7000),
-  { port: 'OBJECT-MARKER' }, undefined]) {
+for (const eventPort of ['/tmp/PATH-MARKER', '7000', 0, -1, 65536, 70000, 1.5, NaN, Infinity, 7000n, parsedSixteenByteInteger(7000),
+  { port: 'OBJECT-MARKER' }, [7000], true, null, undefined]) {
   test(`eventPort ${format(eventPort)} (${typeof eventPort}) is skipped with one line and the session becomes ready`, async t => {
     const { lines, connect } = await sessionWithEventPort(t, eventPort);
     assert.strictEqual(connect.mock.callCount(), 0);
@@ -197,3 +199,93 @@ for (const eventPort of [1, 65535]) {
     assert.doesNotMatch(lines.all.join('\n'), /MARKER/);
   });
 }
+
+// A device whose handshake is driven by the test instead of a socket.
+function deviceWithTxt(t, options) {
+  // Mocking twice in one test would restore the first mock, not the original
+  if (!RTSP.Client.prototype.startHandshake.mock) t.mock.method(RTSP.Client.prototype, 'startHandshake', () => {});
+  const device = new AirTunesDevice('127.0.0.1', new events.EventEmitter(), { port: 7000, ...options }, 0, ['fn=TXT-MARKER']);
+  device.doHandshake();
+  return device;
+}
+
+test('the TXT record is logged only with debug', t => {
+  const lines = captureConsole(t);
+  deviceWithTxt(t, {});
+  assert.doesNotMatch(lines.all.join('\n'), /TXT-MARKER/);
+  deviceWithTxt(t, { debug: true });
+  assert.match(lines.all.join('\n'), /TXT-MARKER/);
+});
+
+for (const [name, reply, code] of [
+  ['a reason phrase', 'RTSP/1.0 500 REASON-MARKER\r\n\r\n', 500],
+  ['an unreadable first line', 'FIRST-LINE-MARKER\r\n\r\n', 599],
+]) {
+  test(`${name} that ends the session is emitted but not logged`, t => {
+    const lines = captureConsole(t);
+    const device = deviceWithTxt(t, {});
+    const emit = t.mock.method(device, 'emit');
+    // No reachable branch passes the phrase to cleanup() today, so do it here
+    device.rtsp.handshakeRefusal = function(response) { this.cleanup(response.status); return null; };
+    device.rtsp.status = 2; // SETUP
+    device.rtsp.processData(reply, Buffer.from(reply));
+    assert.ok(emit.mock.calls.some(call => /MARKER/.test(call.arguments[0])), 'emitted as before');
+    assert.ok(lines.all.includes(`ended by the receiver, status code ${code}`), lines.all.join('\n'));
+    assert.doesNotMatch(lines.all.join('\n'), /MARKER/);
+  });
+}
+
+test('our own end reasons are logged as they are', t => {
+  const lines = captureConsole(t);
+  const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'rtsp.js'), 'utf8');
+  const reasons = new Set([...source.matchAll(/\.cleanup\('(\w+)'/g)].map(match => match[1]).filter(reason => reason !== 'parse_ports'));
+  assert.ok(reasons.has('timeout') && reasons.has('stopped'));
+  for (const reason of [...reasons, 'refused', 'auth_required']) {
+    deviceWithTxt(t, {}).rtsp.cleanup(reason);
+    assert.ok(lines.all.includes(reason), `${reason} is not logged by name`);
+  }
+});
+
+for (const [name, error, logged] of [
+  ['one of ours', new Error('could not decrypt response'), 'could not decrypt response'],
+  ['one that quotes the receiver', new Error('Invalid integer: MARKER'), 'Error'],
+  ['a TypeError', new TypeError('MARKER'), 'TypeError'],
+]) {
+  test(`an error while handling a reply is logged safely: ${name}`, async t => {
+    const lines = captureConsole(t);
+    const server = net.createServer(socket => {
+      socket.on('error', () => {});
+      socket.on('data', () => socket.write('RTSP/1.0 200 OK\r\n\r\n'));
+      t.after(() => socket.destroy());
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => server.close());
+    const client = new RTSP.Client(50, null, { lastSeq: 0 }, {});
+    t.after(() => client.cleanup('stopped'));
+    const ended = new Promise(resolve => client.on('end', (...args) => resolve(args)));
+    client.processData = () => { throw error; };
+    client.startHandshake({ control: { port: 1 }, timing: { port: 2 } }, '127.0.0.1', server.address().port);
+    assert.deepStrictEqual(await ended, ['protocol_error', error.message], 'emitted as before');
+    assert.deepStrictEqual(lines.errors, [`RTSP error from 127.0.0.1: ${logged}`]);
+  });
+}
+
+test('the SETPEERS line shows the sanitised host', async t => {
+  const lines = captureConsole(t);
+  const { client } = clientAt(t, RTSP.requestStates.SETPEERS, {});
+  client.hostip = 'speaker\r\n\u202e';
+  await client.sendNextRequest();
+  assert.ok(lines.all.includes("[ 'speaker', '127.0.0.1' ]"), lines.all.join('\n'));
+});
+
+test('with debug, spaced secret headers are redacted and plist bodies are left out', t => {
+  const lines = captureConsole(t);
+  const { client } = clientAt(t, SETUP_AP2_1, { debug: true });
+  client.sendNextRequest = () => {};
+  const body = bplistCreator({ timingPort: 1, note: 'BODY-MARKER' });
+  const header = `RTSP/1.0 200 OK\r\n WWW-Authenticate : Digest nonce="NONCE-MARKER"\r\nContent-Length: ${body.length}\r\n\r\n`;
+  client.processData(header, Buffer.concat([Buffer.from(header), body]));
+  const output = lines.all.join('\n');
+  assert.match(output, /WWW-Authenticate: <redacted>[\s\S]*<bplist body>/);
+  assert.doesNotMatch(output, /MARKER/);
+});
