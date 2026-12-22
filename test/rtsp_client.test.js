@@ -7,57 +7,61 @@ const { deriveEventChannelKeys } = require('../lib/event_channel');
 const { Credentials } = require('../lib/homekit/credentials');
 const { EncryptedFrameReader } = require('../lib/rtsp_framing');
 
-// A receiver that answers the first request with `reply`.
-async function connectTo(reply) {
+// A receiver that answers the first request with `reply`. It is closed when the
+// test ends, pass or fail, so a failing test cannot keep the process running.
+async function connectTo(t, reply) {
   const server = net.createServer(socket => {
     socket.on('error', () => {});
     socket.once('data', () => reply(socket));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const client = new RTSP.Client(50, null, { lastSeq: 0 }, { airplay2: true, transient: true });
+  t.after(() => { if (client.status !== 7) client.cleanup('stopped'); server.close(); });
   const ended = new Promise(resolve => client.on('end', resolve));
   client.startHandshake({ control: { port: 1 }, timing: { port: 2 } }, '127.0.0.1', server.address().port);
-  return { client, ended, close: () => { if (client.status !== 7) client.cleanup('stopped'); server.close(); } };
+  return { client, ended };
 }
 
-test('an unreadable pairing response ends this receiver without throwing', async () => {
-  const session = await connectTo(socket => {
+test('an unreadable pairing response ends this receiver without throwing', async t => {
+  const session = await connectTo(t, socket => {
     socket.write('RTSP/1.0 200 OK\r\nCSeq: 1\r\n\r\n');
     socket.once('data', () => socket.write('not an rtsp response\r\n\r\n'));
   });
   assert.ok(['pair_failed', 'protocol_error'].includes(await session.ended));
-  session.close();
 });
 
-test('an exception while handling a response ends this receiver without throwing', async () => {
-  const session = await connectTo(socket => socket.write('RTSP/1.0 200 OK\r\n\r\n'));
+test('an exception while handling a response ends this receiver without throwing', async t => {
+  const session = await connectTo(t, socket => socket.write('RTSP/1.0 200 OK\r\n\r\n'));
   session.client.processData = () => { throw new TypeError("Cannot read properties of undefined (reading 'Content-Length')"); };
   assert.strictEqual(await session.ended, 'protocol_error');
-  session.close();
 });
 
-test('a response body in a later TCP segment is waited for', async () => {
-  const session = await connectTo(socket => {
+test('a response body in a later TCP segment is waited for', async t => {
+  const session = await connectTo(t, socket => {
     socket.write('RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 4\r\n\r\n');
     setTimeout(() => socket.write('body'), 30);
   });
   const message = await new Promise(resolve => { session.client.processData = (header, data) => resolve(data); });
   assert.ok(message.toString().endsWith('\r\n\r\nbody'));
-  session.close();
 });
 
 // Opens the event channel of a client against a local receiver.
-async function openEventChannelAgainst(sharedSecret) {
+async function openEventChannelAgainst(t, sharedSecret) {
   const accepted = [];
   const server = net.createServer(socket => { socket.on('error', () => {}); accepted.push(socket); });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const client = new RTSP.Client(50, null, { lastSeq: 0 }, { airplay2: true });
+  t.after(() => {
+    client.eventsocket?.destroy();
+    accepted.forEach(socket => socket.destroy());
+    server.close();
+  });
   client.hostip = '127.0.0.1';
   client.eventPort = server.address().port;
   client.sharedSecret = sharedSecret;
   client.openEventChannel();
   while (!accepted.length) await new Promise(resolve => setTimeout(resolve, 5));
-  return { client, receiverSocket: accepted[0], accepted, server };
+  return { client, receiverSocket: accepted[0] };
 }
 
 // Resolves with what happened first: the socket closing, or a deadline passing.
@@ -68,8 +72,8 @@ function closedWithin(socket, milliseconds) {
   });
 }
 
-test('a decrypt failure on the event channel destroys only the event socket', async () => {
-  const { client, receiverSocket, accepted, server } = await openEventChannelAgainst(Buffer.alloc(32, 1));
+test('a decrypt failure on the event channel destroys only the event socket', async t => {
+  const { client, receiverSocket } = await openEventChannelAgainst(t, Buffer.alloc(32, 1));
   const mainSocket = new net.Socket();
   client.socket = mainSocket;
   const eventSocket = client.eventsocket;
@@ -82,9 +86,6 @@ test('a decrypt failure on the event channel destroys only the event socket', as
     outcome = await closed;
   } finally {
     console.error = originalError;
-    eventSocket.destroy();
-    accepted.forEach(socket => socket.destroy());
-    server.close();
   }
   assert.strictEqual(outcome, 'closed');
   assert.strictEqual(client.eventsocket, null, 'the closed socket is dropped');
@@ -92,15 +93,12 @@ test('a decrypt failure on the event channel destroys only the event socket', as
   assert.notStrictEqual(client.status, 7);
 });
 
-test('opening the event channel again destroys the previous socket', async () => {
-  const { client, accepted, server } = await openEventChannelAgainst(Buffer.alloc(32, 1));
+test('opening the event channel again destroys the previous socket', async t => {
+  const { client } = await openEventChannelAgainst(t, Buffer.alloc(32, 1));
   const first = client.eventsocket;
   client.openEventChannel();
   assert.ok(first.destroyed);
   assert.notStrictEqual(client.eventsocket, first);
-  client.eventsocket.destroy();
-  accepted.forEach(socket => socket.destroy());
-  server.close();
 });
 
 test('opening the event channel without a shared secret skips it without a socket', () => {
