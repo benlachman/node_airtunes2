@@ -151,6 +151,7 @@ These are always written to the console, without the `debug` option. They hold o
 The timing and control sockets ignore packets from any address but the receiver's, without a log line. On macOS all devices use the same timing port, so when two receivers connect at the same moment, one's timing requests can be ignored until the other's handshake ends. On Linux each device has its own port.
 * `Sending <method> <uri> CSeq <number>`: for the OPTIONS digest, AirPlay 2 SETUP and AirPlay 2 RECORD requests. The URI is `*` or our own address and session number. With `debug` the request's headers follow. The values of `Authorization`, `WWW-Authenticate` and `Active-Remote`, and pairing bodies, are never logged.
 * `RTSP error from <host>: <reason>`: a reply could not be handled or the next request could not be made, so the session ends. The reason is one of our own fixed messages or just the error's type; `debug` adds the whole error.
+* `RTSP cleanup error from <host>: <reason>`: a listener of ours or of the application threw while the session ended. The session is closed all the same.
 * `Handshake reply from <host>: <request> got <code> (mode <mode>): <action>`: a non-2xx reply before `'ready'`, at most once per request sent. `<request>` is our name for it (such as `SETUP_AP2_1`), `<code>` is clamped to 100-599, and `<action>` is one of:
   * `refused`, `auth_required`: the session ends with that status.
   * `busy`, `no_password`, `bad_password`: the session ends with that error.

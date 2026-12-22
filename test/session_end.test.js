@@ -162,7 +162,7 @@ test('a status listener that throws on a stop is logged, and leaves no handle op
   assert.deepStrictEqual(await handlesAfter(100), before);
   assertClosed();
   assert.strictEqual(audioOut.listenerCount('packet'), 0);
-  assert.deepStrictEqual(errorsOf(errors), ['RTSP error from 127.0.0.1: Error']);
+  assert.deepStrictEqual(errorsOf(errors), ['RTSP cleanup error from 127.0.0.1: Error']);
   assert.deepStrictEqual(fatal, []);
 });
 
@@ -248,3 +248,20 @@ test('a request that cannot be made ends the session once, and later ones do not
   assert.strictEqual(client.timeout, null);
   assert.deepStrictEqual(errors, ['RTSP error from 127.0.0.1: TypeError']);
 });
+
+for (const [failure, fail] of [
+  ['a request that cannot be made', client => client.sendNextRequest()],
+  ['a reply that cannot be handled', client => client.endForProtocolError(new TypeError('MARKER'))], // from the socket's 'data' handler
+]) {
+  test(`an 'end' listener that throws after ${failure} is logged, and nothing is thrown or rejected`, async t => {
+    const errors = [];
+    t.mock.method(console, 'error', (...args) => errors.push(args.join(' ')));
+    const client = new RTSP.Client(50, null, { lastSeq: 0 }, {});
+    client.on('end', () => { throw new RangeError('MARKER'); });
+    client.hostip = '127.0.0.1';
+    client.status = RTSP.requestStates.SETUP; // without a socket
+    await fail(client);
+    assert.strictEqual(client.status, CLOSED);
+    assert.deepStrictEqual(errors, ['RTSP error from 127.0.0.1: TypeError', 'RTSP cleanup error from 127.0.0.1: RangeError']);
+  });
+}
