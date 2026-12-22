@@ -17,6 +17,7 @@ const PASSWORD = 'PASSWORD-MARKER';
 const ACTIVE_REMOTE = '123456789';
 const CHALLENGE = 'RTSP/1.0 401 Unauthorized\r\nWWW-Authenticate: Digest realm="REALM-MARKER", nonce="NONCE-MARKER"\r\n\r\n';
 const SKIPPED = 'Skipping the event channel for 127.0.0.1: the SETUP response had no valid eventPort';
+const describe = port => typeof port === 'number' ? String(port) : port == null ? 'missing' : typeof port;
 
 function captureConsole(t) {
   const lines = { all: [], errors: [] };
@@ -35,7 +36,7 @@ function clientAt(t, status, options) {
   const client = new RTSP.Client(50, PASSWORD, { lastSeq: 0 }, { airplay2: true, senderId: 'x', ...options });
   Object.assign(client, { status, hostip: '127.0.0.1', announceId: '42', activeRemote: ACTIVE_REMOTE, controlPort: 0, timingPort: 0 });
   client.credentials = { encrypt: buffer => buffer, writeKey: Buffer.alloc(32) };
-  client.socket = { write: data => { if (data.length) sent.push(Buffer.from(data)); }, destroy() {}, address: () => ({ address: '127.0.0.1' }) };
+  client.socket = { write: data => { if (data.length) sent.push(Buffer.from(data)); }, destroy() {}, address: () => ({ address: '127.0.0.1' }), remoteAddress: '127.0.0.1' };
   t.after(() => {
     client.cleanup('stopped');
     for (const socket of [client.timingsocket, client.controlsocket]) { try { socket.close(); } catch (_) {} }
@@ -123,14 +124,14 @@ test('always-on lines show receiver data only as numbers', async t => {
   const lines = captureConsole(t);
   const { client } = clientAt(t, SETUP_AP2_2, {});
   await client.sendNextRequest();
-  client.controlsocket.emit('message', Buffer.from('MARKER'), {});
+  client.controlsocket.emit('message', Buffer.from('MARKER'), { address: '127.0.0.1' });
   client.sendNextRequest = () => {};
   client.status = SETUP_AP2_1;
   reply(client, bplistCreator({ eventPort: 7000, timingPort: { toString: 'MARKER', valueOf: 'MARKER' } }));
   client.status = PAIR_SETUP_1;
   reply(client, tlv.encode(tlv.Tag.BackOff, Buffer.from([30, 0]), tlv.Tag.Salt, SALT, tlv.Tag.PublicKey, PUBLIC_KEY));
   assert.ok(lines.all.includes('controlsocket.data 6'));
-  assert.ok(lines.all.includes('timing port ok not a number'));
+  assert.ok(lines.all.includes('Ignoring the timing port of 127.0.0.1: the SETUP response had no valid timing port (object)'));
   assert.ok(lines.all.some(line => line.includes('Try again in 30 seconds')));
   assert.doesNotMatch(lines.all.join('\n'), /MARKER|<Buffer/);
 });
@@ -178,21 +179,21 @@ function parsedSixteenByteInteger(value) {
   return bplistParser.parseBuffer(Buffer.concat([Buffer.from('bplist00'), integer, Buffer.from([8]), trailer]))[0];
 }
 
-for (const eventPort of ['/tmp/PATH-MARKER', '7000', 0, -1, 65536, 70000, 1.5, NaN, Infinity, 7000n, parsedSixteenByteInteger(7000),
+for (const eventPort of ['/tmp/PATH-MARKER', '70000', '7000 ', 0, -1, 65536, 70000, 1.5, NaN, Infinity, 7000n, parsedSixteenByteInteger(7000),
   { port: 'OBJECT-MARKER' }, [7000], true, null, undefined]) {
   test(`eventPort ${format(eventPort)} (${typeof eventPort}) is skipped with one line and the session becomes ready`, async t => {
     const { lines, connect } = await sessionWithEventPort(t, eventPort);
     assert.strictEqual(connect.mock.callCount(), 0);
-    assert.deepStrictEqual(lines.errors, [SKIPPED]);
+    assert.deepStrictEqual(lines.errors, [`${SKIPPED} (${describe(eventPort)})`]);
     assert.strictEqual(lines.all.filter(line => /event channel|eventPort/i.test(line)).length, 1);
-    assert.doesNotMatch(lines.all.join('\n'), /MARKER|7000/);
+    assert.doesNotMatch(lines.all.join('\n'), typeof eventPort === 'number' ? /MARKER/ : /MARKER|7000/);
   });
 }
 
-for (const eventPort of [1, 65535]) {
-  test(`eventPort ${eventPort} is connected to, and an error is logged by its code only`, async t => {
+for (const eventPort of [1, 65535, '7000']) {
+  test(`eventPort ${format(eventPort)} is connected to, and an error is logged by its code only`, async t => {
     const { lines, connect, eventSocket } = await sessionWithEventPort(t, eventPort);
-    assert.deepStrictEqual(connect.mock.calls.map(call => call.arguments), [[eventPort, '127.0.0.1']]);
+    assert.deepStrictEqual(connect.mock.calls.map(call => call.arguments), [[Number(eventPort), '127.0.0.1']]);
     eventSocket.emit('error', Object.assign(new Error('MARKER'), { code: 'ECONNREFUSED' }));
     assert.deepStrictEqual(lines.errors, []);
     assert.ok(lines.all.includes('eventsocket.error ECONNREFUSED'));
