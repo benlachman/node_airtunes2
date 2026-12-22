@@ -16,6 +16,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
+    # A leaked handle keeps a test process running, which is otherwise only
+    # stopped by GitHub's limit of 6 hours.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:

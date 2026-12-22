@@ -4,6 +4,7 @@ const dgram = require('dgram');
 const { format, inspect } = require('util');
 const RTSP = require('../lib/rtsp');
 const UDPServers = require('../lib/udp_servers');
+const config = require('../lib/config');
 const { describePort, usablePort } = require('../lib/util');
 const { fakeReceiver, startSending, until } = require('./fake_receiver');
 
@@ -194,6 +195,87 @@ test('each UDP socket has an error listener as soon as it is bound', async t => 
   assert.deepStrictEqual(failures, ['EFAKE', 'EFAKE']);
 });
 
+function usePlatform(t, platform) {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { ...original, value: platform });
+  t.after(() => Object.defineProperty(process, 'platform', original));
+}
+
+// Collects every 'ports' event of a new pair of sockets.
+async function bindResults(t) {
+  const servers = new UDPServers(), results = [];
+  t.after(() => servers.close());
+  servers.on('ports', error => results.push(error));
+  servers.on('socket_error', error => results.push(error));
+  servers.bind(HOST);
+  const sockets = [servers.control.socket, servers.timing.socket];
+  await until(() => results.length, 'the ports');
+  await new Promise(resolve => setTimeout(resolve, 50));
+  return { servers, sockets, results };
+}
+
+test('on macOS the ports in use are skipped, one listener per event', async t => {
+  usePlatform(t, 'darwin');
+  const { udp_default_port } = config;
+  const occupants = [];
+  t.after(() => occupants.forEach(socket => socket.close()));
+  for (const offset of [0, 1, 3]) {
+    const occupant = dgram.createSocket('udp4');
+    occupants.push(occupant);
+    await new Promise((resolve, reject) => occupant.once('error', reject).bind(udp_default_port + offset, resolve));
+  }
+  const { servers, sockets, results } = await bindResults(t);
+  assert.deepStrictEqual(results, [null]);
+  assert.deepStrictEqual([servers.control.port, servers.timing.port], [udp_default_port + 2, udp_default_port + 4]);
+  sockets.forEach((socket, index) => {
+    assert.strictEqual(socket.address().port, [servers.control, servers.timing][index].port);
+    assert.strictEqual(socket.listenerCount('error'), 1);
+    assert.strictEqual(socket.listenerCount('listening'), 0);
+  });
+});
+
+const failure = () => Object.assign(new Error('MARKER'), { code: 'EACCES' });
+const FAILING_BINDS = {
+  'an error event': function() { process.nextTick(() => this.emit('error', failure())); },
+  'an exception': () => { throw failure(); },
+};
+
+for (const [how, bind] of Object.entries(FAILING_BINDS)) {
+  for (const platform of ['darwin', 'linux']) {
+    test(`a bind that fails with ${how} is reported once and closes both sockets, ${platform}`, async t => {
+      usePlatform(t, platform);
+      const close = t.mock.method(dgram.Socket.prototype, 'close');
+      t.mock.method(dgram.Socket.prototype, 'bind', bind);
+      const servers = new UDPServers(), errors = [];
+      servers.on('ports', error => errors.push(error.code));
+      servers.bind(HOST);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      assert.deepStrictEqual(errors, ['EACCES']);
+      assert.strictEqual(close.mock.callCount(), 2);
+      assert.deepStrictEqual([servers.control.socket, servers.timing.socket], [null, null]);
+    });
+  }
+}
+
+for (const listening of [false, true]) {
+  test(`a bind failure ends only that device, ${listening ? 'with' : 'without'} an 'error' listener`, async t => {
+    const healthy = await fakeReceiver(t), receiver = await fakeReceiver(t);
+    const { add, assertUnaffected } = startSending(t);
+    const other = add(healthy, false);
+    await until(() => other.statuses().includes('ready'), 'the healthy receiver');
+    const mocked = t.mock.method(dgram.Socket.prototype, 'bind', FAILING_BINDS['an error event']);
+    const { device, statuses } = add(receiver, false), errors = [];
+    if (listening) device.on('error', (...args) => errors.push(args));
+    await until(() => statuses().includes('stopped'), 'the end');
+    mocked.mock.restore();
+    await assertUnaffected(healthy);
+    assert.deepStrictEqual(statuses(), ['stopped']);
+    assert.deepStrictEqual(errors, listening ? [['udp_ports', 'EACCES']] : []);
+    assert.strictEqual(device.audioSocket, null);
+    assert.deepStrictEqual(receiver.methods, []);
+  });
+}
+
 // The AirPlay 2 handshake has its own timing and control sockets.
 test('a failing socket of an AirPlay 2 handshake ends only that session, once', async t => {
   const errors = [];
@@ -206,7 +288,7 @@ test('a failing socket of an AirPlay 2 handshake ends only that session, once', 
     client.socket = { write() {}, destroy() {}, address: () => ({ address: HOST }), remoteAddress: HOST };
     const ends = [];
     client.on('end', (...reason) => ends.push(reason));
-    t.after(() => { client.clearTimeout(); client[socketName].close(); });
+    t.after(() => { client.cleanup('stopped'); });
     await client.sendNextRequest();
     const socket = client[socketName];
     if (socketName === 'timingsocket') {
